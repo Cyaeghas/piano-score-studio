@@ -1,0 +1,23 @@
+# Python cache & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local build & signing artifacts (never commit private signing keys or personal song caches)
+output/
+dist/
+.apk_build/
+.apk_signing/
+*.keystore
+*.jks
+*.p12
+*.idsig
+
+# Backups & OS metadata
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
