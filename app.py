@@ -29,6 +29,7 @@ from flask import Flask, jsonify, render_template_string, request, send_file, Re
 import numpy as np
 
 import demo_scores
+import score_library as sl
 import transcriber as tr
 import exporters as ex
 
@@ -789,6 +790,106 @@ def api_upload_audio():
     return jsonify({'song_id': song_id, 'title': title, 'score': raw_score, 'c_major': c_score})
 
 
+def _persist_imported_score_bundle(song_id: str, raw_score: dict) -> tuple[dict, dict]:
+    s_dir = OUTPUT_DIR / song_id
+    s_dir.mkdir(parents=True, exist_ok=True)
+    c_score = tr.transpose_score_to_c_major(raw_score)
+    (s_dir / 'score_data.json').write_text(json.dumps(raw_score, ensure_ascii=False, indent=2), encoding='utf-8')
+    (s_dir / f'{song_id}.pianoscore.json').write_text(json.dumps({
+        'format': 'pianoscore-studio-v3',
+        'id': song_id,
+        'title': raw_score.get('title', song_id),
+        'raw': raw_score,
+        'c_major': c_score,
+    }, ensure_ascii=False, indent=2), encoding='utf-8')
+    SONG_STORE[song_id] = {'raw': raw_score, 'c_major': c_score}
+    return raw_score, c_score
+
+
+@app.route('/api/score_hub/search')
+def api_score_hub_search():
+    q = (request.args.get('q') or '').strip()
+    cat = (request.args.get('category') or 'all').strip().lower()
+    items = sl.search_online_scores(q, category=cat, limit=40)
+    return jsonify({'items': items})
+
+
+@app.route('/api/score_hub/import', methods=['POST'])
+def api_score_hub_import():
+    data = request.get_json(force=True, silent=True) or {}
+    item = data.get('item') or {}
+    if not isinstance(item, dict) or not item.get('source'):
+        return jsonify({'error': 'Invalid score item payload'}), 400
+
+    synced_lrc = (data.get('synced_lyrics') or '').strip() or None
+    if item.get('source') == 'pop909' and not synced_lrc:
+        q_lrc = f"{item.get('title', '')} {item.get('artist', '')}".strip()
+        hits = _fetch_lrclib_search(q_lrc, limit=3)
+        if hits:
+            synced_lrc = hits[0].get('syncedLyrics') or hits[0].get('plainLyrics') or None
+
+    try:
+        raw_score = sl.import_catalog_item(item, synced_lyrics=synced_lrc)
+    except Exception as exc:
+        return jsonify({'error': f'在线谱面拉取失败: {exc}'}), 502
+
+    base_id = re.sub(r'[^a-zA-Z0-9_]+', '_', str(item.get('id') or f'hub_{int(time.time())}')).strip('_')
+    song_id = f'hub_{base_id}'
+    raw_score, c_score = _persist_imported_score_bundle(song_id, raw_score)
+    return jsonify({'song_id': song_id, 'title': raw_score['title'], 'score': raw_score, 'c_major': c_score})
+
+
+@app.route('/api/import_score_file', methods=['POST'])
+def api_import_score_file():
+    if 'file' not in request.files:
+        return jsonify({'error': 'No score file uploaded'}), 400
+    f = request.files['file']
+    fname = f.filename or 'score.mid'
+    raw_bytes = f.read(15 * 1024 * 1024)
+    try:
+        raw_score = sl.import_score_bytes_auto(raw_bytes, filename=fname)
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 400
+
+    song_id = f'score_{int(time.time())}'
+    raw_score, c_score = _persist_imported_score_bundle(song_id, raw_score)
+    return jsonify({'song_id': song_id, 'title': raw_score['title'], 'score': raw_score, 'c_major': c_score})
+
+
+@app.route('/api/import_score_url', methods=['POST'])
+def api_import_score_url():
+    import ipaddress
+    data = request.get_json(force=True, silent=True) or {}
+    score_url = (data.get('score_url') or '').strip()
+    title = (data.get('title') or '').strip() or None
+    parsed = urllib.parse.urlparse(score_url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return jsonify({'error': '请输入有效的 http/https 谱面文件直链'}), 400
+    try:
+        resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
+        if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_link_local:
+            return jsonify({'error': '不允许访问内网地址'}), 403
+    except Exception:
+        return jsonify({'error': '无法解析域名'}), 400
+
+    req = urllib.request.Request(score_url, headers={'User-Agent': 'PianoScoreStudio/3.1'})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw_bytes = r.read(15 * 1024 * 1024)
+    except Exception as exc:
+        return jsonify({'error': f'下载谱面失败: {exc}'}), 502
+
+    fname = urllib.parse.unquote(Path(parsed.path).name) or 'remote_score.mid'
+    try:
+        raw_score = sl.import_score_bytes_auto(raw_bytes, filename=fname, title=title)
+    except Exception as exc:
+        return jsonify({'error': str(exc)}), 400
+
+    song_id = f'urlscore_{int(time.time())}'
+    raw_score, c_score = _persist_imported_score_bundle(song_id, raw_score)
+    return jsonify({'song_id': song_id, 'title': raw_score['title'], 'score': raw_score, 'c_major': c_score})
+
+
 @app.route('/export/<song_id>/<difficulty>/<key_mode>/<fmt>')
 def export_file(song_id: str, difficulty: str, key_mode: str, fmt: str):
     bundle = ensure_song_processed(song_id)
@@ -1274,6 +1375,7 @@ MOBILE_APP_HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="song-picker"><select id="songSelect" onchange="loadSelectedSong()"></select></div>
   <span class="posture-pill" id="foldPostureBadge" title="折叠屏形态自适应">📖 大屏自适应</span>
   <div class="appbar-actions">
+    <button class="icon-btn" onclick="openScoreHubModal()" title="在线现成琴谱库（POP909华语精编 · 古典双轨 · ABC民谣）"><span class="ico">🎼</span><span class="lbl">在线搜谱</span></button>
     <button class="icon-btn" onclick="openOnlineModal()" title="在线选歌下载 · 同步歌词下载"><span class="ico">🌐</span><span class="lbl">选歌 · 歌词</span></button>
     <button class="icon-btn" onclick="openImportModal()" title="曲库 · 局域网同步 · 导入"><span class="ico">📚</span><span class="lbl">曲库 · 同步</span></button>
     <button class="icon-btn" onclick="openModal('uploadModal')" title="音频转谱"><span class="ico">🎙️</span><span class="lbl">音频转谱</span></button>
@@ -1380,22 +1482,79 @@ MOBILE_APP_HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 </footer>
 
+<!-- Online Ready-Made Piano Score Hub (POP909 + Classical Dual-Track + ABC Folk) -->
+<div class="modal-backdrop" id="scoreHubModal" onclick="if(event.target===this)closeModal('scoreHubModal')">
+  <div class="modal-card" style="max-width:670px;">
+    <div class="modal-head">
+      <div class="mh-ico">🎼</div>
+      <div><h3>在线现成琴谱库 · 一键导入跟弹</h3><p>POP909 华语流行三轨精编 (909首) · 古典钢琴双轨原谱 (337首) · 世界民谣 ABC 谱库</p></div>
+      <button class="close-x" onclick="closeModal('scoreHubModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="panel hl">
+        <div class="row">
+          <input type="text" id="scoreHubSearchInput" class="input" placeholder="搜歌名、歌手、作曲家或曲名，如：周杰伦 / 十年 / 致爱丽丝 / 肖邦 / Greensleeves" oninput="onScoreHubQueryInput()" onkeydown="if(event.key==='Enter')runScoreHubSearch()">
+          <button class="btn gold" id="scoreHubSearchBtn" onclick="runScoreHubSearch()">🔍 搜谱</button>
+        </div>
+        <div class="pill-group" style="margin-top:10px; display:inline-flex; flex-wrap:wrap;">
+          <div class="pill on" id="hubcat_all" onclick="setScoreHubCategory('all')">🔥 全部精选</div>
+          <div class="pill" id="hubcat_pop909" onclick="setScoreHubCategory('pop909')">🎤 华语流行精编 (909首)</div>
+          <div class="pill" id="hubcat_classical" onclick="setScoreHubCategory('classical')">🎻 古典钢琴名曲 (337首)</div>
+          <div class="pill" id="hubcat_abc" onclick="setScoreHubCategory('abc')">🍀 世界民谣/ABC谱</div>
+        </div>
+        <div class="hot-chips">
+          <span class="hot-chip" onclick="quickScoreHubSearch('周杰伦', 'pop909')">🎤 周杰伦 (23首)</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('陈奕迅', 'pop909')">🎤 陈奕迅 · 十年/爱情转移</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('林俊杰', 'pop909')">🎤 林俊杰 (16首)</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('邓丽君', 'pop909')">🎤 邓丽君 (15首)</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('王菲', 'pop909')">🎤 王菲 · 我愿意/匆匆那年</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('致爱丽丝', 'classical')">🎻 致爱丽丝</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('肖邦', 'classical')">🎻 肖邦夜曲/圆舞曲</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('月光', 'classical')">🎻 贝多芬/德彪西·月光</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('莫扎特', 'classical')">🎻 土耳其进行曲</span>
+          <span class="hot-chip" onclick="quickScoreHubSearch('卡农', 'abc')">🍀 D大调卡农/绿袖子</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="lib-head">
+          <div class="panel-title">🎶 搜谱结果 <span class="tag full" id="scoreHubCountTag">双难度 + 自动指法 + 1=C转调</span></div>
+        </div>
+        <div class="panel-desc">华语流行谱由专业乐手按录音室原曲人工编配（含前奏/间奏轨、真实左手钢琴伴奏轨与斜杠和弦，导入时<b>自动联网配齐整首 LRC 同步歌词</b>）；古典与 ABC 谱保留整首完整双轨织体。</div>
+        <div id="scoreHubResultsContainer" class="online-list" style="max-height:330px;"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">🔗 粘贴任意网页谱面文件直链导入 <span class="tag">支持 .mid / .mxl / .musicxml / .abc</span></div>
+        <div class="panel-desc">在其他公开网站（如 GitHub、MuseScore 开源集、Mutopia、ABC 谱站等）复制现成谱面文件链接后粘贴到此处，即可一键解析整首全曲：</div>
+        <div class="row" style="margin-top:9px;">
+          <input type="text" id="directScoreUrlInput" class="input" placeholder="粘贴 .mid / .midi / .mxl / .musicxml / .xml / .abc 公开直链 URL…">
+          <button class="btn teal" id="directScoreUrlBtn" onclick="importDirectScoreUrl()">📥 导入谱面</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Library & score import -->
 <div class="modal-backdrop" id="importModal" onclick="if(event.target===this)closeModal('importModal')">
   <div class="modal-card">
     <div class="modal-head">
       <div class="mh-ico">📚</div>
-      <div><h3>曲库与谱面导入</h3><p>导入的谱面会永久保存在本机</p></div>
+      <div><h3>曲库与整首谱面无损导入</h3><p>支持 .mid / .mxl (MuseScore压缩谱) / .musicxml / .abc / .pianoscore.json</p></div>
       <button class="close-x" onclick="closeModal('importModal')">✕</button>
     </div>
     <div class="modal-body">
       <div class="panel hl">
-        <div class="panel-title">从文件导入谱面 <span class="tag">离线可用</span></div>
-        <div class="panel-desc">支持 <code>.musicxml</code> / <code>.xml</code>、<code>.mid</code> / <code>.midi</code> 与电脑端生成的 <code>.pianoscore.json</code>。导入后自动生成双难度、1=C 全白键版和左右手指法。</div>
+        <div class="lib-head">
+          <div class="panel-title">从本地文件无损导入整首谱面 <span class="tag full">离线全曲可用</span></div>
+          <button class="btn gold" style="height:30px; font-size:12px;" onclick="closeModal('importModal');openScoreHubModal()">🎼 去在线谱库搜现成谱</button>
+        </div>
+        <div class="panel-desc">支持你在任何琴谱网站下载的整首 <code>.mxl</code>（MuseScore 压缩包）、<code>.musicxml</code> / <code>.xml</code>、双轨 <code>.mid</code> / <code>.midi</code>、<code>.abc</code> 简谱/字母谱及 <code>.pianoscore.json</code>，完整保留整首双轨伴奏并自动生成 1=C 白键版与人体工学指法。</div>
         <label class="dropzone">
           <div class="dz-ico">📄</div>
-          <div><b>点击选择谱面文件</b><small>MusicXML · MIDI · PianoScore JSON</small></div>
-          <input type="file" id="scoreFileInput" accept=".musicxml,.xml,.mid,.midi,.json" onchange="handleScoreFileImport(this)">
+          <div><b>点击选择现成谱面文件（整首无损解析）</b><small>MXL · MusicXML · MIDI · ABC · PianoScore JSON</small></div>
+          <input type="file" id="scoreFileInput" accept=".mxl,.musicxml,.xml,.mid,.midi,.abc,.json" onchange="handleScoreFileImport(this)">
         </label>
       </div>
       <div class="panel">
@@ -1582,6 +1741,7 @@ MOBILE_APP_HTML_TEMPLATE = """<!DOCTYPE html>
 
 <script>
 const EMBEDDED_LIBRARY = __EMBEDDED_LIBRARY_JSON__;
+const SCORE_CATALOG_RAW = __SCORE_CATALOG_JSON__;
 const USER_LIB_STORAGE_KEY = 'pianoscore_user_custom_library_v2';
 const KNOWN_LAN_HOSTS_KEY = 'pianoscore_known_lan_hosts_v1';
 
@@ -3230,16 +3390,45 @@ async function handleScoreFileImport(inputEl) {
       } else {
         alert('JSON 文件格式无法识别，请选择 .pianoscore.json 或 score_data.json');
       }
+      return;
+    }
+
+    // Prefer lossless Python server parser when connected to backend
+    if (window.location.protocol.startsWith('http') && !window.PianoScoreNative) {
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const res = await fetch('/api/import_score_file', { method: 'POST', body: fd });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.score) {
+            registerImportedBundle(data.song_id || ('score_' + Date.now()), data.score, data.c_major);
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+
+    const baseTitle = name.replace(/\\.[^.]+$/, '');
+    if (lower.endsWith('.mxl')) {
+      const buf = await file.arrayBuffer();
+      const xmlText = await unpackMxlZipBufferJS(buf);
+      const raw = parseMusicXMLToScore(xmlText, baseTitle);
+      registerImportedBundle('mxl_' + Date.now(), raw, null);
     } else if (lower.endsWith('.musicxml') || lower.endsWith('.xml')) {
       const text = await file.text();
-      const raw = parseMusicXMLToScore(text, name.replace(/\\.[^.]+$/, ''));
+      const raw = parseMusicXMLToScore(text, baseTitle);
       registerImportedBundle('xml_' + Date.now(), raw, null);
     } else if (lower.endsWith('.mid') || lower.endsWith('.midi')) {
       const buf = await file.arrayBuffer();
-      const raw = parseMidiToScore(buf, name.replace(/\\.[^.]+$/, ''));
+      const raw = parseMidiToScore(buf, baseTitle, null);
       registerImportedBundle('mid_' + Date.now(), raw, null);
+    } else if (lower.endsWith('.abc')) {
+      const text = await file.text();
+      const raw = parseAbcToScoreJS(text, baseTitle);
+      registerImportedBundle('abc_' + Date.now(), raw, null);
     } else {
-      alert('请选择 .musicxml, .xml, .mid, .midi 或 .json 格式的谱面文件');
+      alert('请选择 .mxl, .musicxml, .xml, .mid, .midi, .abc 或 .json 格式的谱面文件');
     }
   } catch (err) {
     alert('导入谱面出错: ' + (err.message || err));
@@ -3248,7 +3437,7 @@ async function handleScoreFileImport(inputEl) {
   }
 }
 
-function helperToNnJp(mp, relTonic) {
+function helperToNnJp(mp, relTonic, useFlats = false) {
   const jpMap = {0:'1',1:'#1',2:'2',3:'b3',4:'3',5:'4',6:'#4',7:'5',8:'#5',9:'6',10:'b7',11:'7'};
   const pc = ((mp % 12) + 12) % 12;
   const oct = Math.floor(mp / 12) - 1;
@@ -3258,117 +3447,319 @@ function helperToNnJp(mp, relTonic) {
   let jp = jpMap[deg];
   if (rOct > 0) jp += "'".repeat(Math.min(2, rOct));
   else if (rOct < 0) jp += ",".repeat(Math.min(2, -rOct));
-  return [`${PC_SHARP[pc]}${oct}`, jp];
+  const names = useFlats ? PC_FLAT : PC_SHARP;
+  return [`${names[pc]}${oct}`, jp];
+}
+
+async function unpackMxlZipBufferJS(arrayBuf) {
+  const u8 = new Uint8Array(arrayBuf);
+  if (u8.length < 4 || u8[0] !== 0x50 || u8[1] !== 0x4B) {
+    return new TextDecoder('utf-8').decode(u8);
+  }
+  const dv = new DataView(arrayBuf);
+  let pos = 0;
+  const entries = [];
+  while (pos + 30 <= u8.length && dv.getUint32(pos, true) === 0x04034b50) {
+    const method = dv.getUint16(pos + 8, true);
+    const compSize = dv.getUint32(pos + 18, true);
+    const nameLen = dv.getUint16(pos + 26, true);
+    const extraLen = dv.getUint16(pos + 28, true);
+    const nameBytes = u8.subarray(pos + 30, pos + 30 + nameLen);
+    const entryName = new TextDecoder('utf-8').decode(nameBytes);
+    const dataStart = pos + 30 + nameLen + extraLen;
+    const compData = u8.subarray(dataStart, dataStart + compSize);
+    entries.push({ name: entryName, method, compData });
+    pos = dataStart + compSize;
+  }
+  const xmlEntry = entries.find(e => !e.name.startsWith('META-INF/') && /\\.(musicxml|xml)$/i.test(e.name));
+  if (!xmlEntry) throw new Error('.mxl 压缩包中未找到有效的 MusicXML 内容');
+  if (xmlEntry.method === 0) {
+    return new TextDecoder('utf-8').decode(xmlEntry.compData);
+  }
+  if (xmlEntry.method === 8 && typeof DecompressionStream !== 'undefined') {
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    writer.write(xmlEntry.compData);
+    writer.close();
+    const outBuf = await new Response(ds.readable).arrayBuffer();
+    return new TextDecoder('utf-8').decode(outBuf);
+  }
+  throw new Error('当前浏览器不支持离线解压该 .mxl 算法，请连接电脑服务端导入');
+}
+
+const VALID_SLOTS_16_JS = new Set([1, 2, 3, 4, 6, 8, 12, 16]);
+
+function clampHandPitchesJS(pitches, isRh) {
+  if (!pitches || !pitches.length) return [];
+  let uniq = Array.from(new Set(pitches.map(p => Math.round(p)))).sort((a, b) => a - b);
+  if (isRh) {
+    let lead = uniq[uniq.length - 1];
+    while (lead > 86) { uniq = uniq.map(p => p - 12); lead = uniq[uniq.length - 1]; }
+    while (lead < 57) { uniq = uniq.map(p => p + 12); lead = uniq[uniq.length - 1]; }
+    let within = uniq.filter(p => (lead - p) <= 12 && p >= 55);
+    if (within.length > 3) within = [within[0], within[within.length - 2], within[within.length - 1]];
+    return within.length ? within : [lead];
+  } else {
+    let bass = uniq[0];
+    while (bass < 34) { uniq = uniq.map(p => p + 12); bass = uniq[0]; }
+    while (bass > 57) { uniq = uniq.map(p => p - 12); bass = uniq[0]; }
+    let within = uniq.filter(p => (p - bass) <= 12 && p <= 64);
+    if (within.length > 3) within = [within[0], within[1], within[within.length - 1]];
+    return within.length ? within : [bass];
+  }
+}
+
+function slotsToMeasureEventsJS(slots, relTonic, useFlats, isRh) {
+  const events = [];
+  let sCur = 0;
+  const keyOf = (c) => (c && c.pitches && c.pitches.length) ? `${c.pitches.join(',')}|${c.oid}` : '';
+  while (sCur < 16) {
+    const cell = slots[sCur];
+    const k0 = keyOf(cell);
+    let maxLen = (sCur < 8) ? (8 - sCur) : (16 - sCur);
+    if (sCur === 0 && slots.every(c => keyOf(c) === k0)) maxLen = 16;
+    if (sCur % 2 === 1) maxLen = Math.min(maxLen, (sCur % 4 === 1) ? 2 : 1);
+    let runLen = 1;
+    while (runLen < maxLen && keyOf(slots[sCur + runLen]) === k0) runLen++;
+    while (!VALID_SLOTS_16_JS.has(runLen) && runLen > 1) runLen--;
+    const beatPos = +(sCur * 0.25).toFixed(4);
+    const durBeats = +(runLen * 0.25).toFixed(4);
+    if (!k0) {
+      events.push({ is_rest: true, beat_start: beatPos, duration_beats: durBeats, pitches: [] });
+    } else {
+      const pList = clampHandPitchesJS(cell.pitches, isRh);
+      const leadP = pList[pList.length - 1];
+      const [nn, jp] = helperToNnJp(leadP, relTonic, useFlats);
+      let fNum = 3, fLbl = '3';
+      if (!isRh) {
+        if (pList.length === 1) {
+          fNum = pList[0] <= 46 ? 5 : (pList[0] <= 53 ? 2 : 1);
+          fLbl = String(fNum);
+        } else if (pList.length === 2) {
+          fNum = 5; fLbl = '5/1';
+        } else {
+          fNum = 5; fLbl = '5/2/1';
+        }
+      }
+      const evObj = {
+        is_rest: false, beat_start: beatPos, duration_beats: durBeats,
+        pitches: pList, lead_pitch: leadP, note_name: nn, jianpu: jp,
+        fingering: fNum, fingering_label: fLbl, velocity: cell.vel || (isRh ? 80 : 62)
+      };
+      if (isRh) {
+        evObj.is_interlude = Boolean(cell.isInst);
+        evObj.lyric = cell.lyric || '';
+      }
+      events.push(evObj);
+    }
+    sCur += runLen;
+  }
+  return events;
+}
+
+function buildEasyLhFromChordsJS(ch1, ch2, relTonic, useFlats) {
+  const evs = [];
+  [ch1, ch2].forEach((ch, hi) => {
+    const b0 = hi * 2.0;
+    const bpc = (typeof ch.bass_pc === 'number') ? ch.bass_pc : ch.root_pc;
+    let bm = 36 + bpc;
+    if (bm < 38) bm += 12;
+    const fm = bm + 7;
+    [[0.0, bm, 5, 62], [1.0, fm, 1, 56]].forEach(([off, mp, fn, vl]) => {
+      const [nn, jp] = helperToNnJp(mp, relTonic, useFlats);
+      evs.push({
+        is_rest: false, beat_start: b0 + off, duration_beats: 1.0,
+        pitches: [mp], lead_pitch: mp, note_name: nn, jianpu: jp,
+        fingering: fn, fingering_label: String(fn), velocity: vl
+      });
+    });
+  });
+  return evs;
+}
+
+function inferChordFromPcsJS(pcWeights, bassHint, useFlats) {
+  const names = useFlats ? PC_FLAT : PC_SHARP;
+  const sumW = pcWeights.reduce((a, b) => a + b, 0);
+  if (sumW < 1e-6) {
+    const rpc = (bassHint !== null && bassHint !== undefined) ? bassHint : 0;
+    return { symbol: names[rpc], root_pc: rpc, bass_pc: rpc, quality: 'maj', intervals: [0, 4, 7] };
+  }
+  const maxW = Math.max(...pcWeights, 1e-6);
+  const templates = [
+    ['maj', [0, 4, 7], 0], ['min', [0, 3, 7], 0],
+    ['maj7', [0, 4, 7, 11], -0.06], ['m7', [0, 3, 7, 10], -0.05],
+    ['7', [0, 4, 7, 10], -0.07], ['sus4', [0, 5, 7], -0.1]
+  ];
+  let bestSc = -1e9, bestCh = null;
+  for (let r = 0; r < 12; r++) {
+    templates.forEach(([q, ivs, bias]) => {
+      const ivSet = new Set(ivs.map(iv => (r + iv) % 12));
+      let inS = 0, outS = 0;
+      for (let p = 0; p < 12; p++) {
+        if (ivSet.has(p)) inS += pcWeights[p] / maxW;
+        else outS += (pcWeights[p] / maxW) * 0.22;
+      }
+      inS /= ivs.length;
+      const bBonus = (bassHint === r) ? 0.22 : 0;
+      const sc = inS - outS + bBonus + bias;
+      if (sc > bestSc) {
+        bestSc = sc;
+        const bp = (bassHint !== null && bassHint !== undefined && ivSet.has(bassHint) && bassHint !== r) ? bassHint : r;
+        const qSuffix = q === 'maj' ? '' : (q === 'min' ? 'm' : q);
+        const sym = names[r] + qSuffix + (bp !== r ? `/${names[bp]}` : '');
+        bestCh = { symbol: sym, root_pc: r, bass_pc: bp, quality: q, intervals: ivs };
+      }
+    });
+  }
+  return bestCh;
 }
 
 function parseMusicXMLToScore(xmlText, fallbackTitle) {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
-  const titleNode = doc.querySelector('work-title, movement-title');
+  const titleNode = doc.querySelector('work-title, movement-title, credit-words');
   const title = (titleNode && titleNode.textContent.trim()) ? titleNode.textContent.trim() : fallbackTitle;
   const fifthsNode = doc.querySelector('key > fifths');
   const fifths = fifthsNode ? parseInt(fifthsNode.textContent.trim(), 10) : 0;
+  const modeNode = doc.querySelector('key > mode');
+  const isMinor = modeNode ? modeNode.textContent.trim().toLowerCase().startsWith('min') : false;
   const soundNode = doc.querySelector('sound[tempo]');
-  const bpm = soundNode ? parseFloat(soundNode.getAttribute('tempo')) : 92;
-  const beatDurS = 60.0 / Math.max(40, bpm);
+  const bpm = Math.min(188, Math.max(44, soundNode ? parseFloat(soundNode.getAttribute('tempo')) : 92));
+  const beatDurS = 60.0 / bpm;
 
   const fifthsToTonic = {'0':0, '1':7, '2':2, '3':9, '4':4, '5':11, '6':6, '-1':5, '-2':10, '-3':3, '-4':8, '-5':1, '-6':6};
   const relTonic = fifthsToTonic[String(fifths)] ?? 0;
+  const tonicPc = isMinor ? (relTonic + 9) % 12 : relTonic;
+  const useFlats = fifths < 0;
+  const names = useFlats ? PC_FLAT : PC_SHARP;
 
-  const measureNodes = Array.from(doc.querySelectorAll('part > measure')).slice(0, 32);
-  let divisions = 4;
-  const origMeasures = [];
-  const easyMeasures = [];
+  const parts = Array.from(doc.querySelectorAll('score-partwise > part, part'));
+  if (!parts.length) throw new Error('MusicXML 未包含有效声部');
+  const rhPart = parts[0];
+  const lhPart = parts.length >= 2 ? parts[1] : null;
+  const rhMNodes = Array.from(rhPart.querySelectorAll(':scope > measure')).slice(0, 200);
+  const lhMNodes = lhPart ? Array.from(lhPart.querySelectorAll(':scope > measure')).slice(0, 200) : [];
 
-  measureNodes.forEach((mNode, mIdx) => {
-    const divNode = mNode.querySelector('attributes > divisions');
-    if (divNode) divisions = Math.max(1, parseInt(divNode.textContent.trim(), 10));
+  let div1 = 4, div2 = 4, oidSeq = 1;
+  const origMeasures = [], easyMeasures = [], sections = [];
 
-    let curTick1 = 0, curTick2 = 0;
-    const rhOrig = [], lhOrig = [];
+  function extractMeasurePart(mNode, curDiv, forceHand) {
+    const dNode = mNode.querySelector('attributes > divisions');
+    if (dNode && parseInt(dNode.textContent.trim(), 10) > 0) curDiv = parseInt(dNode.textContent.trim(), 10);
+    let tick = 0, lastRhT = 0, lastLhT = 0, lastRhOid = 0, lastLhOid = 0;
+    const rhN = [], lhN = [];
     Array.from(mNode.children).forEach(ch => {
       if (ch.tagName === 'backup') {
-        const d = parseInt(ch.querySelector('duration')?.textContent || '0', 10);
-        curTick1 = Math.max(0, curTick1 - d);
+        tick = Math.max(0, tick - parseInt(ch.querySelector('duration')?.textContent || '0', 10));
+      } else if (ch.tagName === 'forward') {
+        tick += parseInt(ch.querySelector('duration')?.textContent || '0', 10);
       } else if (ch.tagName === 'note') {
+        if (ch.querySelector('grace')) return;
         const isRest = Boolean(ch.querySelector('rest'));
         const isChord = Boolean(ch.querySelector('chord'));
-        const durTicks = parseInt(ch.querySelector('duration')?.textContent || String(divisions), 10);
-        const durBeats = Math.max(0.25, Math.min(4.0, durTicks / divisions));
-        const staffNum = parseInt(ch.querySelector('staff')?.textContent || '1', 10);
-
+        const durTicks = parseInt(ch.querySelector('duration')?.textContent || String(curDiv), 10);
+        const durBeats = Math.max(0.25, durTicks / curDiv);
+        const staffTxt = ch.querySelector('staff')?.textContent.trim() || '';
         let mp = 60;
         if (!isRest) {
           const step = ch.querySelector('pitch > step')?.textContent.trim() || 'C';
           const oct = parseInt(ch.querySelector('pitch > octave')?.textContent || '4', 10);
-          const alter = parseInt(ch.querySelector('pitch > alter')?.textContent || '0', 10);
-          mp = (oct + 1) * 12 + (STEP_SEMI[step] ?? 0) + alter;
+          const alt = parseFloat(ch.querySelector('pitch > alter')?.textContent || '0');
+          mp = (oct + 1) * 12 + (STEP_SEMI[step] ?? 0) + Math.round(alt);
         }
-        const targetHand = (staffNum === 2 || (!ch.querySelector('staff') && !isRest && mp < 58)) ? 'lh' : 'rh';
-        const list = targetHand === 'rh' ? rhOrig : lhOrig;
-        const bStart = (targetHand === 'rh' ? curTick1 : curTick2) / divisions;
-
-        if (isChord && list.length > 0 && !list[list.length - 1].is_rest) {
-          list[list.length - 1].pitches.push(mp);
-          list[list.length - 1].lead_pitch = Math.max(...list[list.length - 1].pitches);
-        } else if (bStart < 4.0) {
-          const [nn, jp] = isRest ? ['', '0'] : helperToNnJp(mp, relTonic);
-          const fNode = ch.querySelector('notations > technical > fingering');
-          const lyrNode = ch.querySelector('lyric > text');
-          const fVal = fNode ? fNode.textContent.trim() : String((Math.round(bStart * 2) % 5) + 1);
-          const lyrVal = (lyrNode && !/^[0-9#b',.]+$/.test(lyrNode.textContent.trim())) ? lyrNode.textContent.trim() : '';
-          list.push({
-            is_rest: isRest,
-            beat_start: bStart,
-            duration_beats: Math.min(durBeats, 4.0 - bStart),
-            pitches: isRest ? [] : [mp],
-            lead_pitch: mp,
-            note_name: nn,
-            jianpu: jp,
-            fingering: parseInt(fVal, 10) || 3,
-            fingering_label: fVal,
-            lyric: lyrVal
-          });
-          if (targetHand === 'rh') curTick1 += durTicks;
-          else curTick2 += durTicks;
+        const hand = forceHand || (staffTxt === '2' ? 'lh' : (staffTxt === '1' ? 'rh' : (!isRest && mp < 58 ? 'lh' : 'rh')));
+        const lyrNode = ch.querySelector('lyric > text');
+        const lyr = (lyrNode && !/^[0-9#b',.\\-]+$/.test(lyrNode.textContent.trim())) ? lyrNode.textContent.trim() : '';
+        if (isChord) {
+          const b0 = (hand === 'rh' ? lastRhT : lastLhT) / curDiv;
+          const oid = hand === 'rh' ? lastRhOid : lastLhOid;
+          if (!isRest) (hand === 'rh' ? rhN : lhN).push({ b0, dur: durBeats, mp, oid, lyr });
+        } else {
+          const b0 = tick / curDiv;
+          const oid = ++oidSeq;
+          if (hand === 'rh') { lastRhT = tick; lastRhOid = oid; } else { lastLhT = tick; lastLhOid = oid; }
+          if (!isRest) (hand === 'rh' ? rhN : lhN).push({ b0, dur: durBeats, mp, oid, lyr });
+          tick += durTicks;
         }
       }
     });
+    return [curDiv, rhN, lhN];
+  }
 
-    if (rhOrig.length === 0) {
-      rhOrig.push({ is_rest: true, beat_start: 0.0, duration_beats: 4.0, pitches: [] });
+  rhMNodes.forEach((mNode, mIdx) => {
+    const r1 = extractMeasurePart(mNode, div1, lhPart ? 'rh' : null);
+    div1 = r1[0];
+    let lhAll = r1[2];
+    if (lhPart && mIdx < lhMNodes.length) {
+      const r2 = extractMeasurePart(lhMNodes[mIdx], div2, 'lh');
+      div2 = r2[0];
+      lhAll = lhAll.concat(r2[2]);
     }
-    if (lhOrig.length === 0) {
-      const bRoot = 48 + relTonic - (relTonic > 5 ? 12 : 0);
-      const [n1, j1] = helperToNnJp(bRoot, relTonic);
-      const [n5, j5] = helperToNnJp(bRoot + 7, relTonic);
-      lhOrig.push({ is_rest: false, beat_start: 0.0, duration_beats: 2.0, pitches: [bRoot], lead_pitch: bRoot, note_name: n1, jianpu: j1 });
-      lhOrig.push({ is_rest: false, beat_start: 2.0, duration_beats: 2.0, pitches: [bRoot + 7], lead_pitch: bRoot + 7, note_name: n5, jianpu: j5 });
+    const rhB = Array.from({ length: 16 }, () => []);
+    const lhB = Array.from({ length: 16 }, () => []);
+    r1[1].forEach(n => {
+      const s0 = Math.round(n.b0 * 4), ds = Math.max(1, Math.round(n.dur * 4));
+      for (let s = Math.max(0, s0); s < Math.min(16, s0 + ds); s++) rhB[s].push(Object.assign({}, n, { head: s === Math.max(0, s0) }));
+    });
+    lhAll.forEach(n => {
+      const s0 = Math.round(n.b0 * 4), ds = Math.max(1, Math.round(n.dur * 4));
+      for (let s = Math.max(0, s0); s < Math.min(16, s0 + ds); s++) lhB[s].push(n);
+    });
+    const rhOrigS = new Array(16).fill(null), rhEasyS = new Array(16).fill(null), lhOrigS = new Array(16).fill(null);
+    for (let k = 0; k < 16; k++) {
+      if (rhB[k].length) {
+        const sr = rhB[k].sort((a, b) => a.mp - b.mp);
+        const pl = clampHandPitchesJS(sr.map(x => x.mp), true);
+        const lyr = (sr.find(x => x.head && x.lyr) || {}).lyr || '';
+        rhOrigS[k] = { pitches: pl, oid: sr[0].oid * 13 + sr[sr.length - 1].oid, vel: 80, lyric: lyr };
+        rhEasyS[k] = { pitches: [pl[pl.length - 1]], oid: sr[sr.length - 1].oid, vel: 80, lyric: lyr };
+      }
+      if (lhB[k].length) {
+        const sl = lhB[k].sort((a, b) => a.mp - b.mp);
+        lhOrigS[k] = { pitches: clampHandPitchesJS(sl.map(x => x.mp), false), oid: sl[0].oid * 13 + sl[sl.length - 1].oid, vel: 64 };
+      }
     }
+    const barChords = [0, 1].map(hb => {
+      const pcW = new Array(12).fill(0);
+      const bCands = [];
+      for (let k = hb * 8; k < (hb + 1) * 8; k++) {
+        rhB[k].forEach(x => { pcW[((x.mp % 12) + 12) % 12] += 1.0; });
+        lhB[k].forEach(x => { pcW[((x.mp % 12) + 12) % 12] += 1.3; bCands.push(x.mp); });
+      }
+      const bh = bCands.length ? (((Math.min(...bCands) % 12) + 12) % 12) : null;
+      return Object.assign({ beat: hb * 2.0 }, inferChordFromPcsJS(pcW, bh, useFlats));
+    });
 
-    const chords = [
-      { beat: 0.0, symbol: PC_SHARP[relTonic], root_pc: relTonic, quality: 'maj' },
-      { beat: 2.0, symbol: PC_SHARP[(relTonic + 7) % 12], root_pc: (relTonic + 7) % 12, quality: 'maj' }
-    ];
-    origMeasures.push({ measure_number: mIdx + 1, chords, right_hand: rhOrig, left_hand: lhOrig });
-    const rhEasy = rhOrig.map(e => Object.assign({}, e, { pitches: e.is_rest ? [] : [e.lead_pitch] }));
-    easyMeasures.push({ measure_number: mIdx + 1, chords, right_hand: rhEasy, left_hand: lhOrig });
+    const rhOrigEvs = slotsToMeasureEventsJS(rhOrigS, relTonic, useFlats, true);
+    const rhEasyEvs = slotsToMeasureEventsJS(rhEasyS, relTonic, useFlats, true);
+    const lhEasyEvs = buildEasyLhFromChordsJS(barChords[0], barChords[1], relTonic, useFlats);
+    const lhOrigEvs = lhOrigS.some(Boolean) ? slotsToMeasureEventsJS(lhOrigS, relTonic, useFlats, false) : JSON.parse(JSON.stringify(lhEasyEvs));
+
+    const smarker = mIdx === 0 ? '主题 Theme A' : (mIdx % 16 === 0 ? `段落 Section ${String.fromCharCode(65 + Math.min(7, mIdx >> 4))}` : '');
+    const stype = mIdx === 0 ? 'intro' : (((mIdx >> 4) % 2 === 1) ? 'chorus' : 'verse');
+    const dyn = mIdx === 0 ? 'mp' : (stype === 'chorus' ? 'f' : 'mf');
+    const barT0 = +(mIdx * 4.0 * beatDurS).toFixed(4);
+    if (smarker) sections.push({ measure: mIdx + 1, time_s: barT0, type: stype, label: smarker, dynamic: dyn });
+
+    origMeasures.push({ measure_number: mIdx + 1, start_time_s: barT0, section_type: stype, section_marker: smarker, dynamic: dyn, pedal: true, chords: barChords, right_hand: rhOrigEvs, left_hand: lhOrigEvs });
+    easyMeasures.push({ measure_number: mIdx + 1, start_time_s: barT0, section_type: stype, section_marker: smarker, dynamic: dyn, pedal: true, chords: JSON.parse(JSON.stringify(barChords)), right_hand: rhEasyEvs, left_hand: lhEasyEvs });
   });
 
   assignErgonomicRhFingeringDpJS(origMeasures);
   assignErgonomicRhFingeringDpJS(easyMeasures);
   return {
-    title, bpm, beat_dur_s: beatDurS, n_measures: origMeasures.length,
+    title, schema_version: 4, bpm, beat_dur_s: beatDurS, first_beat_s: 0.0, n_measures: origMeasures.length,
+    sections,
     key: {
-      tonic_pc: relTonic, rel_major_tonic_pc: relTonic, mode: 'major',
-      fifths, use_flats: fifths < 0,
-      key_name: `${PC_SHARP[relTonic]} Major`, tonic_name: PC_SHARP[relTonic]
+      tonic_pc: tonicPc, rel_major_tonic_pc: relTonic, mode: isMinor ? 'minor' : 'major',
+      fifths, use_flats: useFlats,
+      key_name: `${names[tonicPc]} ${isMinor ? 'Minor' : 'Major'}`, tonic_name: names[relTonic]
     },
     arrangements: { easy: easyMeasures, original: origMeasures }
   };
 }
 
-function parseMidiToScore(arrayBuf, fallbackTitle) {
+function parseMidiToScore(arrayBuf, fallbackTitle, pop909Extra = null) {
   const bytes = new Uint8Array(arrayBuf);
   let pos = 0;
   function rU32() { const v = (bytes[pos]<<24)|(bytes[pos+1]<<16)|(bytes[pos+2]<<8)|bytes[pos+3]; pos+=4; return v>>>0; }
@@ -3383,33 +3774,47 @@ function parseMidiToScore(arrayBuf, fallbackTitle) {
     return v;
   }
 
-  rU32(); rU32(); rU16();
+  rU32(); const hdrLen = rU32(); rU16();
   const nTracks = rU16();
   const tpq = rU16() || 480;
-  let bpm = 96;
-  const rawNotes = [];
+  pos = 8 + hdrLen;
+
+  const tracks = [];
+  const tempos = [];
+  let keyFifths = null, keyMinor = false;
 
   for (let t = 0; t < nTracks; t++) {
     if (pos + 8 > bytes.length) break;
-    rU32();
+    const cid = String.fromCharCode(bytes[pos], bytes[pos+1], bytes[pos+2], bytes[pos+3]);
+    pos += 4;
     const trkLen = rU32();
     const trkEnd = Math.min(bytes.length, pos + trkLen);
-    let tick = 0, runningStatus = 0;
+    if (cid !== 'MTrk') { pos = trkEnd; continue; }
+
+    let tick = 0, runningStatus = 0, tName = '';
     const active = new Map();
+    const notes = [];
 
     while (pos < trkEnd) {
       tick += rVar();
+      if (pos >= trkEnd) break;
       let st = bytes[pos];
-      if (st < 0x80) { st = runningStatus; } else { pos++; runningStatus = st; }
-      const hi = st & 0xF0;
+      if (st < 0x80) { st = runningStatus; } else { pos++; if (st < 0xF0) runningStatus = st; }
+      const hi = st & 0xF0, ch = st & 0x0F;
       if (hi === 0x90 || hi === 0x80) {
         const mp = bytes[pos++], vel = bytes[pos++];
+        if (ch === 9) continue;
+        const k = `${ch}_${mp}`;
         if (hi === 0x90 && vel > 0) {
-          active.set(mp, tick);
-        } else if (active.has(mp)) {
-          const t0 = active.get(mp);
-          active.delete(mp);
-          rawNotes.push({ mp, beat0: t0 / tpq, durBeats: Math.max(0.5, (tick - t0) / tpq) });
+          if (active.has(k)) {
+            const prev = active.get(k);
+            if (tick > prev[0]) notes.push({ tick0: prev[0], durTicks: tick - prev[0], mp, vel: prev[1] });
+          }
+          active.set(k, [tick, vel]);
+        } else if (active.has(k)) {
+          const prev = active.get(k);
+          active.delete(k);
+          if (tick > prev[0]) notes.push({ tick0: prev[0], durTicks: tick - prev[0], mp, vel: prev[1] });
         }
       } else if (hi === 0xA0 || hi === 0xB0 || hi === 0xE0) {
         pos += 2;
@@ -3418,79 +3823,670 @@ function parseMidiToScore(arrayBuf, fallbackTitle) {
       } else if (st === 0xFF) {
         const metaType = bytes[pos++];
         const mLen = rVar();
-        if (metaType === 0x51 && mLen === 3) {
+        if (metaType === 0x03 && !tName) {
+          tName = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(pos, pos + mLen)).trim();
+        } else if (metaType === 0x51 && mLen === 3) {
           const mpqn = (bytes[pos]<<16)|(bytes[pos+1]<<8)|bytes[pos+2];
-          if (mpqn > 0) bpm = Math.round(60000000 / mpqn);
+          if (mpqn > 0) tempos.push(60000000.0 / mpqn);
+        } else if (metaType === 0x59 && mLen >= 2 && keyFifths === null) {
+          const sf = bytes[pos] > 127 ? bytes[pos] - 256 : bytes[pos];
+          if (sf >= -7 && sf <= 7) { keyFifths = sf; keyMinor = (bytes[pos + 1] === 1); }
         }
         pos += mLen;
       } else if (st === 0xF0 || st === 0xF7) {
         pos += rVar();
+      } else {
+        pos++;
       }
     }
+    tracks.push({ name: tName, notes });
     pos = trkEnd;
   }
 
-  const maxBeat = rawNotes.reduce((m, n) => Math.max(m, n.beat0 + n.durBeats), 16);
-  const nMeasures = Math.min(24, Math.max(4, Math.ceil(maxBeat / 4)));
-  const relTonic = 0;
-  const origMeasures = [], easyMeasures = [];
+  tempos.sort((a, b) => a - b);
+  let bpm = tempos.length ? tempos[Math.floor(tempos.length / 2)] : 96.0;
+  if (!pop909Extra) {
+    if (bpm < 52) bpm *= 2;
+    else if (bpm > 168) bpm *= 0.5;
+  }
+  bpm = Math.round(bpm * 10) / 10;
+  const beatDurS = 60.0 / bpm;
+  const noteTracks = tracks.filter(t => t.notes.length > 0);
+  if (!noteTracks.length) throw new Error('MIDI 文件中未检测到音符轨道');
+
+  const barTicks = 4 * tpq;
+  const slotTicks = Math.max(1, Math.floor(tpq / 4));
+  let baseTick = 0, firstBarTimeS = 0.0;
+
+  const isPop909 = noteTracks.some(t => t.name.toUpperCase().includes('MELODY')) && noteTracks.some(t => t.name.toUpperCase().includes('PIANO'));
+  let rhRaw = [], lhRaw = [];
+
+  if (isPop909) {
+    const melT = noteTracks.find(t => t.name.toUpperCase().includes('MELODY'))?.notes || [];
+    const brgT = noteTracks.find(t => t.name.toUpperCase().includes('BRIDGE'))?.notes || [];
+    const pnoT = noteTracks.find(t => t.name.toUpperCase().includes('PIANO'))?.notes || [];
+    const allT = [...melT, ...brgT, ...pnoT];
+    const minT = Math.min(...allT.map(n => n.tick0));
+    const secPerTick = (60.0 / bpm) / tpq;
+    if (pop909Extra && pop909Extra.firstDownbeatS !== undefined) {
+      baseTick = Math.round(pop909Extra.firstDownbeatS / secPerTick);
+      while (baseTick > minT + tpq / 4) baseTick -= barTicks;
+    } else {
+      baseTick = Math.floor(minT / barTicks) * barTicks;
+    }
+    firstBarTimeS = Math.max(0, baseTick * secPerTick);
+
+    const medOf = (arr) => {
+      if (!arr.length) return 68;
+      const s = arr.map(x => x.mp).sort((a, b) => a - b);
+      return s[Math.floor(s.length / 2)];
+    };
+    const melSh = 12 * Math.round((68.0 - medOf(melT)) / 12.0);
+    const brgSh = 12 * Math.round((69.0 - medOf(brgT)) / 12.0);
+    melT.forEach(n => rhRaw.push({ tick0: n.tick0, durTicks: n.durTicks, mp: n.mp + melSh, vel: Math.max(72, n.vel), isInst: false, role: 'mel' }));
+    brgT.forEach(n => rhRaw.push({ tick0: n.tick0, durTicks: n.durTicks, mp: n.mp + brgSh, vel: n.vel, isInst: true, role: 'brg' }));
+    pnoT.forEach(n => {
+      if (n.mp < 60) lhRaw.push({ tick0: n.tick0, durTicks: n.durTicks, mp: n.mp, vel: n.vel });
+      else rhRaw.push({ tick0: n.tick0, durTicks: n.durTicks, mp: n.mp, vel: n.vel, isInst: true, role: 'pno' });
+    });
+  } else {
+    const rTrks = noteTracks.filter(t => /right|treble|melody|vocal|rh/i.test(t.name));
+    const lTrks = noteTracks.filter(t => /left|bass|accomp|lh/i.test(t.name));
+    if (rTrks.length && lTrks.length) {
+      rTrks.forEach(t => rhRaw.push(...t.notes));
+      lTrks.forEach(t => lhRaw.push(...t.notes));
+    } else if (noteTracks.length >= 2) {
+      const sorted = [...noteTracks].sort((a, b) => {
+        const ma = a.notes[Math.floor(a.notes.length / 2)].mp;
+        const mb = b.notes[Math.floor(b.notes.length / 2)].mp;
+        return mb - ma;
+      });
+      rhRaw.push(...sorted[0].notes);
+      sorted.slice(1).forEach(t => lhRaw.push(...t.notes));
+    } else {
+      noteTracks[0].notes.forEach(n => { if (n.mp >= 60) rhRaw.push(n); else lhRaw.push(n); });
+    }
+    const minT = Math.min(...rhRaw.concat(lhRaw).map(n => n.tick0));
+    baseTick = Math.floor(minT / barTicks) * barTicks;
+  }
+
+  const maxT = Math.max(...rhRaw.concat(lhRaw).map(n => n.tick0 + n.durTicks));
+  const nMeasures = Math.min(200, Math.max(4, Math.ceil((maxT - baseTick) / barTicks)));
+  const totalSlots = nMeasures * 16;
+
+  // Determine key signature
+  const fifthsMap = {'0':0, '1':7, '2':2, '3':9, '4':4, '5':11, '6':6, '-1':5, '-2':10, '-3':3, '-4':8, '-5':1, '-6':6};
+  let fifths = keyFifths !== null ? keyFifths : 0;
+  let relTonic = fifthsMap[String(fifths)] ?? 0;
+  let isMinor = keyMinor;
+  if (pop909Extra && pop909Extra.keyRootPc !== undefined) {
+    isMinor = Boolean(pop909Extra.keyMinor);
+    relTonic = isMinor ? (pop909Extra.keyRootPc + 3) % 12 : pop909Extra.keyRootPc;
+    const revFifths = {0:0, 7:1, 2:2, 9:3, 4:4, 11:5, 6:6, 5:-1, 10:-2, 3:-3, 8:-4, 1:-5};
+    fifths = revFifths[relTonic] ?? 0;
+  } else if (keyFifths === null) {
+    const pcHist = new Array(12).fill(0);
+    rhRaw.concat(lhRaw).slice(0, 600).forEach(n => { pcHist[((n.mp % 12) + 12) % 12] += n.durTicks; });
+    const majIvs = [0, 2, 4, 5, 7, 9, 11];
+    let bestK = 0, bestSc = -1e9;
+    for (let k = 0; k < 12; k++) {
+      const sIn = new Set(majIvs.map(i => (k + i) % 12));
+      let sc = 0;
+      for (let p = 0; p < 12; p++) sc += sIn.has(p) ? pcHist[p] : -1.2 * pcHist[p];
+      if (sc > bestSc) { bestSc = sc; bestK = k; }
+    }
+    relTonic = bestK;
+    const revFifths = {0:0, 7:1, 2:2, 9:3, 4:4, 11:5, 6:6, 5:-1, 10:-2, 3:-3, 8:-4, 1:-5};
+    fifths = revFifths[relTonic] ?? 0;
+  }
+  const tonicPc = isMinor ? (relTonic + 9) % 12 : relTonic;
+  const useFlats = fifths < 0;
+  const names = useFlats ? PC_FLAT : PC_SHARP;
+
+  const rhGrid = Array.from({ length: totalSlots }, () => []);
+  const lhGrid = Array.from({ length: totalSlots }, () => []);
+  rhRaw.forEach((n, idx) => {
+    const s0 = Math.round((n.tick0 - baseTick) / slotTicks);
+    const ds = Math.max(1, Math.round(n.durTicks / slotTicks));
+    for (let s = Math.max(0, s0); s < Math.min(totalSlots, s0 + ds); s++) {
+      rhGrid[s].push({ mp: n.mp, oid: 10000 + idx, vel: n.vel, isInst: Boolean(n.isInst), role: n.role || 'rh' });
+    }
+  });
+  lhRaw.forEach((n, idx) => {
+    const s0 = Math.round((n.tick0 - baseTick) / slotTicks);
+    const ds = Math.max(1, Math.round(n.durTicks / slotTicks));
+    for (let s = Math.max(0, s0); s < Math.min(totalSlots, s0 + ds); s++) {
+      lhGrid[s].push({ mp: n.mp, oid: 60000 + idx, vel: n.vel });
+    }
+  });
+
+  const origMeasures = [], easyMeasures = [], sections = [];
+  let prevSec = '';
 
   for (let m = 0; m < nMeasures; m++) {
-    const b0 = m * 4.0;
-    const rhSlotPitches = new Array(8).fill(null);
-    rawNotes.forEach(n => {
-      if (n.mp >= 58 && n.beat0 >= b0 - 0.1 && n.beat0 < b0 + 3.9) {
-        const s = Math.min(7, Math.max(0, Math.round((n.beat0 - b0) * 2)));
-        let p = n.mp;
-        while (p > 74) p -= 12;
-        while (p < 60) p += 12;
-        if (rhSlotPitches[s] === null || p > rhSlotPitches[s]) rhSlotPitches[s] = p;
+    const sb = m * 16;
+    const rhOrigS = new Array(16).fill(null), rhEasyS = new Array(16).fill(null), lhOrigS = new Array(16).fill(null);
+    let hasMel = false;
+
+    for (let k = 0; k < 16; k++) {
+      const rc = rhGrid[sb + k];
+      if (rc.length) {
+        const melOnly = rc.filter(x => x.role === 'mel');
+        const brgOnly = rc.filter(x => x.role === 'brg');
+        const activePool = melOnly.length ? melOnly : (brgOnly.length ? brgOnly : rc);
+        if (melOnly.length) hasMel = true;
+        const sr = [...activePool].sort((a, b) => a.mp - b.mp);
+        const top = sr[sr.length - 1];
+        const harm = rc.filter(x => top.mp - x.mp >= 3 && top.mp - x.mp <= 10).map(x => x.mp);
+        const pList = clampHandPitchesJS([top.mp, ...harm.slice(-2)], true);
+        rhOrigS[k] = { pitches: pList, oid: sr[0].oid * 17 + top.oid, vel: top.vel, isInst: top.isInst };
+        rhEasyS[k] = { pitches: [pList[pList.length - 1]], oid: top.oid, vel: top.vel, isInst: top.isInst };
       }
-    });
-    const rhOrig = [];
-    let s = 0;
-    while (s < 8) {
-      const p = rhSlotPitches[s];
-      let len = 1;
-      while (s + len < 8 && rhSlotPitches[s + len] === p && (s + len) !== 4) len++;
-      if (p === null) {
-        rhOrig.push({ is_rest: true, beat_start: s * 0.5, duration_beats: len * 0.5, pitches: [] });
-      } else {
-        const [nn, jp] = helperToNnJp(p, relTonic);
-        rhOrig.push({
-          is_rest: false, beat_start: s * 0.5, duration_beats: len * 0.5,
-          pitches: [p], lead_pitch: p, note_name: nn, jianpu: jp, fingering: ((s % 4) + 1)
-        });
+      const lc = lhGrid[sb + k];
+      if (lc.length) {
+        const sl = [...lc].sort((a, b) => a.mp - b.mp);
+        const pLh = clampHandPitchesJS(sl.map(x => x.mp), false);
+        lhOrigS[k] = { pitches: pLh, oid: sl[0].oid * 17 + sl[sl.length - 1].oid, vel: sl[0].vel };
       }
-      s += len;
     }
-    const bRoot = 48;
-    const [n1, j1] = helperToNnJp(bRoot, 0);
-    const [n5, j5] = helperToNnJp(bRoot + 7, 0);
-    const [n8, j8] = helperToNnJp(bRoot + 12, 0);
-    const lhOrig = [];
-    const lhEasy = [];
-    [0.0, 2.0].forEach(hb => {
-      lhEasy.push({ is_rest:false, beat_start:hb, duration_beats:1.0, pitches:[bRoot], lead_pitch:bRoot, note_name:n1, jianpu:j1, fingering:5, fingering_label:'5' });
-      lhEasy.push({ is_rest:false, beat_start:hb+1.0, duration_beats:1.0, pitches:[bRoot+7], lead_pitch:bRoot+7, note_name:n5, jianpu:j5, fingering:1, fingering_label:'1' });
-      [[bRoot,n1,j1,5],[bRoot+7,n5,j5,2],[bRoot+12,n8,j8,1],[bRoot+7,n5,j5,2]].forEach(([ap,an,aj,af], idx) => {
-        lhOrig.push({ is_rest:false, beat_start:hb+idx*0.5, duration_beats:0.5, pitches:[ap], lead_pitch:ap, note_name:an, jianpu:aj, fingering:af, fingering_label:String(af) });
-      });
+
+    const barChords = [0, 1].map(hb => {
+      const pcW = new Array(12).fill(0);
+      const bCands = [];
+      for (let k = hb * 8; k < (hb + 1) * 8; k++) {
+        rhGrid[sb + k].forEach(x => { pcW[((x.mp % 12) + 12) % 12] += 1.0; });
+        lhGrid[sb + k].forEach(x => { pcW[((x.mp % 12) + 12) % 12] += 1.3; bCands.push(x.mp); });
+      }
+      const bh = bCands.length ? (((Math.min(...bCands) % 12) + 12) % 12) : null;
+      return Object.assign({ beat: hb * 2.0 }, inferChordFromPcsJS(pcW, bh, useFlats));
     });
-    const chords = [{ beat: 0.0, symbol: 'C', root_pc: 0, quality: 'maj' }, { beat: 2.0, symbol: 'G', root_pc: 7, quality: 'maj' }];
-    origMeasures.push({ measure_number: m + 1, chords, right_hand: rhOrig, left_hand: lhOrig });
-    easyMeasures.push({ measure_number: m + 1, chords, right_hand: JSON.parse(JSON.stringify(rhOrig)), left_hand: lhEasy });
+
+    const rhOrigEvs = slotsToMeasureEventsJS(rhOrigS, relTonic, useFlats, true);
+    const rhEasyEvs = slotsToMeasureEventsJS(rhEasyS, relTonic, useFlats, true);
+    const lhEasyEvs = buildEasyLhFromChordsJS(barChords[0], barChords[1], relTonic, useFlats);
+    const lhOrigEvs = lhOrigS.some(Boolean) ? slotsToMeasureEventsJS(lhOrigS, relTonic, useFlats, false) : JSON.parse(JSON.stringify(lhEasyEvs));
+
+    let stype = 'verse', slbl = '主歌 Verse', dyn = 'mp';
+    if (isPop909) {
+      if (!hasMel) {
+        if (m < Math.max(2, nMeasures * 0.16)) { stype = 'intro'; slbl = '前奏 Intro'; dyn = 'mp'; }
+        else if (m >= nMeasures * 0.85) { stype = 'outro'; slbl = '尾奏 Outro'; dyn = 'mp'; }
+        else { stype = 'interlude'; slbl = '间奏 Interlude'; dyn = 'mf'; }
+      } else if (m >= nMeasures * 0.25) {
+        stype = 'chorus'; slbl = '副歌 Chorus'; dyn = 'f';
+      }
+    } else {
+      stype = m === 0 ? 'intro' : (((m >> 4) % 2 === 1) ? 'chorus' : 'verse');
+      slbl = m === 0 ? '主题 Theme A' : `段落 Section ${String.fromCharCode(65 + Math.min(7, m >> 4))}`;
+      dyn = stype === 'chorus' ? 'f' : 'mf';
+    }
+    let smarker = '';
+    if (isPop909 ? (stype !== prevSec) : (m === 0 || m % 16 === 0)) {
+      smarker = slbl;
+      prevSec = stype;
+      sections.push({ measure: m + 1, time_s: +(m * 4.0 * beatDurS).toFixed(4), type: stype, label: slbl, dynamic: dyn });
+    }
+
+    const barT0 = +(m * 4.0 * beatDurS).toFixed(4);
+    origMeasures.push({ measure_number: m + 1, start_time_s: barT0, section_type: stype, section_marker: smarker, dynamic: dyn, pedal: true, chords: barChords, right_hand: rhOrigEvs, left_hand: lhOrigEvs });
+    easyMeasures.push({ measure_number: m + 1, start_time_s: barT0, section_type: stype, section_marker: smarker, dynamic: dyn, pedal: true, chords: JSON.parse(JSON.stringify(barChords)), right_hand: rhEasyEvs, left_hand: lhEasyEvs });
   }
 
   assignErgonomicRhFingeringDpJS(origMeasures);
   assignErgonomicRhFingeringDpJS(easyMeasures);
-  assignLyricsJS(origMeasures, fallbackTitle, '');
-  assignLyricsJS(easyMeasures, fallbackTitle, '');
+  const lrcStr = (pop909Extra && pop909Extra.syncedLyrics) ? pop909Extra.syncedLyrics : '';
+  if (lrcStr || Object.keys(SONG_LRC_DB_JS).some(k => fallbackTitle.includes(k))) {
+    assignLyricsJS(origMeasures, fallbackTitle, lrcStr, firstBarTimeS, beatDurS);
+    assignLyricsJS(easyMeasures, fallbackTitle, lrcStr, firstBarTimeS, beatDurS);
+  }
+
   return {
-    title: fallbackTitle, bpm, beat_dur_s: 60.0 / bpm, n_measures: nMeasures,
-    key: { tonic_pc: 0, rel_major_tonic_pc: 0, mode: 'major', fifths: 0, use_flats: false, key_name: 'C Major', tonic_name: 'C' },
+    title: fallbackTitle, schema_version: 4, bpm, beat_dur_s: beatDurS, first_beat_s: 0.0, n_measures: nMeasures,
+    sections,
+    key: {
+      tonic_pc: tonicPc, rel_major_tonic_pc: relTonic, mode: isMinor ? 'minor' : 'major',
+      fifths, use_flats: useFlats,
+      key_name: `${names[tonicPc]} ${isMinor ? 'Minor' : 'Major'}`, tonic_name: names[relTonic]
+    },
     arrangements: { easy: easyMeasures, original: origMeasures }
   };
+}
+
+function parseAbcToScoreJS(abcText, fallbackTitle) {
+  let title = fallbackTitle, unitBeats = 0.5, bpm = 96, keyStr = 'C';
+  const bodyLines = [];
+  abcText.split(/\\r?\\n/).forEach(rawLn => {
+    const ln = rawLn.split('%')[0].trim();
+    if (!ln) return;
+    if (/^[A-Za-z]:/.test(ln)) {
+      const h = ln[0].toUpperCase(), v = ln.slice(2).trim();
+      if (h === 'T' && title === fallbackTitle && v) title = v;
+      else if (h === 'L' && v.includes('/')) { const [n, d] = v.split('/'); unitBeats = 4.0 * parseFloat(n) / parseFloat(d); }
+      else if (h === 'Q') { const m = /(\\d+)\\s*$/.exec(v); if (m) bpm = Math.min(176, Math.max(48, parseFloat(m[1]))); }
+      else if (h === 'K' && v) keyStr = v.split(/\\s+/)[0];
+    } else bodyLines.push(ln);
+  });
+
+  const abcKeys = {
+    'C':[0,0,false,0], 'G':[7,7,false,1], 'D':[2,2,false,2], 'A':[9,9,false,3], 'E':[4,4,false,4], 'F':[5,5,false,-1], 'BB':[10,10,false,-2],
+    'AM':[9,0,true,0], 'AMIN':[9,0,true,0], 'ADOR':[9,7,true,1], 'EM':[4,7,true,1], 'EMIN':[4,7,true,1], 'EDOR':[4,2,true,2],
+    'BM':[11,2,true,2], 'BMIN':[11,2,true,2], 'DM':[2,5,true,-1], 'DMIN':[2,5,true,-1]
+  };
+  const ku = keyStr.toUpperCase();
+  const [tonicPc, relTonic, isMinor, fifths] = abcKeys[ku] || abcKeys[ku.slice(0, 2)] || [0, 0, false, 0];
+  const useFlats = fifths < 0;
+  const names = useFlats ? PC_FLAT : PC_SHARP;
+  const keyAcc = {};
+  const shOrd = ['F','C','G','D','A','E','B'], flOrd = ['B','E','A','D','G','C','F'];
+  if (fifths > 0) shOrd.slice(0, fifths).forEach(s => { keyAcc[s] = 1; });
+  else if (fifths < 0) flOrd.slice(0, -fifths).forEach(s => { keyAcc[s] = -1; });
+
+  const body = bodyLines.join(' ');
+  const re = /"([^"]+)"|(\\^{1,2}|_{1,2}|=)?([A-Ga-gzZ])([,']*)(\\d*(?:\\/\\d*)?)([<>]?)/g;
+  const seq = [];
+  let curB = 0, brkMult = 1.0, oid = 1, m;
+  while ((m = re.exec(body)) !== null) {
+    if (m[1]) continue;
+    const [, , acc, pch, octM, durM, brk] = m;
+    if (!pch) continue;
+    let mult = 1.0;
+    if (durM) {
+      if (durM.includes('/')) {
+        const [ns, ds] = durM.split('/');
+        mult = (ns ? parseFloat(ns) : 1.0) / (ds ? parseFloat(ds) : 2.0);
+      } else mult = parseFloat(durM);
+    }
+    let db = Math.max(0.25, unitBeats * mult * brkMult);
+    brkMult = 1.0;
+    if (brk === '>') { db *= 1.5; brkMult = 0.5; }
+    else if (brk === '<') { db *= 0.5; brkMult = 1.5; }
+    if (pch === 'z' || pch === 'Z') { curB += db; continue; }
+    const su = pch.toUpperCase();
+    let oct = (pch === pch.toLowerCase() ? 5 : 4) + (octM.match(/'/g) || []).length - (octM.match(/,/g) || []).length;
+    const alt = acc === '^' ? 1 : (acc === '^^' ? 2 : (acc === '_' ? -1 : (acc === '__' ? -2 : (acc === '=' ? 0 : (keyAcc[su] || 0)))));
+    let mp = (oct + 1) * 12 + (STEP_SEMI[su] || 0) + alt;
+    while (mp < 58) mp += 12;
+    while (mp > 84) mp -= 12;
+    seq.push({ b0: curB, dur: db, mp, oid: ++oid });
+    curB += db;
+  }
+  if (!seq.length) throw new Error('ABC 谱面未解析到有效音符');
+
+  const nMeasures = Math.min(160, Math.max(4, Math.ceil(curB / 4.0)));
+  const allS = new Array(nMeasures * 16).fill(null);
+  seq.forEach(ev => {
+    const s0 = Math.round(ev.b0 * 4), ds = Math.max(1, Math.round(ev.dur * 4));
+    for (let s = Math.max(0, s0); s < Math.min(allS.length, s0 + ds); s++) allS[s] = { pitches: [ev.mp], oid: ev.oid, vel: 80 };
+  });
+
+  const beatDurS = 60.0 / bpm;
+  const origMeasures = [], easyMeasures = [];
+  for (let mi = 0; mi < nMeasures; mi++) {
+    const sl = allS.slice(mi * 16, (mi + 1) * 16);
+    const barChords = [0, 1].map(hb => {
+      const pcW = new Array(12).fill(0);
+      for (let k = hb * 8; k < (hb + 1) * 8; k++) if (sl[k]) pcW[sl[k].pitches[0] % 12] += 1;
+      return Object.assign({ beat: hb * 2.0 }, inferChordFromPcsJS(pcW, (mi === 0 && hb === 0) ? tonicPc : null, useFlats));
+    });
+    const rhEvs = slotsToMeasureEventsJS(sl, relTonic, useFlats, true);
+    const lhEasy = buildEasyLhFromChordsJS(barChords[0], barChords[1], relTonic, useFlats);
+    const lhOrig = [];
+    barChords.forEach((ch, hi) => {
+      let bm = 36 + ch.bass_pc; if (bm < 38) bm += 12;
+      [[0, bm, 5], [0.5, bm + 7, 2], [1.0, bm + 12, 1], [1.5, bm + 7, 2]].forEach(([off, mp, fn]) => {
+        const [nn, jp] = helperToNnJp(mp, relTonic, useFlats);
+        lhOrig.push({ is_rest: false, beat_start: hi * 2 + off, duration_beats: 0.5, pitches: [mp], lead_pitch: mp, note_name: nn, jianpu: jp, fingering: fn, fingering_label: String(fn), velocity: 60 });
+      });
+    });
+    const barT0 = +(mi * 4.0 * beatDurS).toFixed(4);
+    origMeasures.push({ measure_number: mi + 1, start_time_s: barT0, section_type: 'verse', section_marker: mi === 0 ? '主题 Theme A' : '', dynamic: 'mf', pedal: true, chords: barChords, right_hand: JSON.parse(JSON.stringify(rhEvs)), left_hand: lhOrig });
+    easyMeasures.push({ measure_number: mi + 1, start_time_s: barT0, section_type: 'verse', section_marker: mi === 0 ? '主题 Theme A' : '', dynamic: 'mf', pedal: true, chords: JSON.parse(JSON.stringify(barChords)), right_hand: rhEvs, left_hand: lhEasy });
+  }
+  assignErgonomicRhFingeringDpJS(origMeasures);
+  assignErgonomicRhFingeringDpJS(easyMeasures);
+  return {
+    title, schema_version: 4, bpm, beat_dur_s: beatDurS, first_beat_s: 0.0, n_measures: nMeasures,
+    sections: [{ measure: 1, time_s: 0, type: 'verse', label: '主题 Theme A', dynamic: 'mf' }],
+    key: { tonic_pc: tonicPc, rel_major_tonic_pc: relTonic, mode: isMinor ? 'minor' : 'major', fifths, use_flats: useFlats, key_name: `${names[tonicPc]} ${isMinor ? 'Minor' : 'Major'}`, tonic_name: names[relTonic] },
+    arrangements: { easy: easyMeasures, original: origMeasures }
+  };
+}
+
+// ============================================================================
+// Online Ready-Made Piano Score Hub (POP909 + Classical + ABC, Server + Offline APK)
+// ============================================================================
+let scoreHubCategory = 'all';
+let scoreHubDebounce = null;
+
+const CLASSICAL_TITLES_JS = {
+  'Beethoven/elise.mid': ['致爱丽丝 Für Elise WoO 59', 100],
+  'Beethoven/mond_1.mid': ['月光奏鸣曲 第一乐章 Moonlight Sonata Op.27', 99],
+  'Beethoven/pathetique_2.mid': ['悲怆奏鸣曲 第二乐章 (如歌的柔板) Op.13', 98],
+  'Bach/bach_846.mid': ['平均律 C大调第一前奏曲 BWV 846', 99],
+  'Mozart/mz_331_3.mid': ['土耳其进行曲 Turkish March K.331', 99],
+  'Mozart/mz_545_1.mid': ['C大调第一钢琴奏鸣曲 K.545', 97],
+  'Debussy/deb_clai.mid': ['月光 Clair de Lune', 99],
+  'Chopin/chpn_op66.mid': ['升c小调幻想即兴曲 Op.66', 98],
+  'Chopin/chpn-p15.mid': ['雨滴前奏曲 Raindrop Prelude Op.28 No.15', 97],
+  'Chopin/chpn_op27_2.mid': ['降D大调夜曲 Nocturne Op.27 No.2', 96],
+  'Chopin/chp_op18.mid': ['降E大调华丽大圆舞曲 Op.18', 95],
+  'Chopin/chpn_op10_e12.mid': ['革命练习曲 Op.10 No.12', 95],
+  'Liszt/liz_liebestraum.mid': ['爱之梦第三首 Liebestraum No.3', 98],
+  'Liszt/liz_et3.mid': ['钟 La Campanella', 97],
+  'Schumann/scn15_7.mid': ['梦幻曲 Träumerei Op.15 No.7', 98],
+  'Tchaikovsky/ty_juni.mid': ['四季·六月 船歌 Barcarolle', 96]
+};
+
+const COMPOSER_CN_JS = {
+  'Bach':'巴赫 Bach', 'Beethoven':'贝多芬 Beethoven', 'Chopin':'肖邦 Chopin', 'Debussy':'德彪西 Debussy',
+  'Liszt':'李斯特 Liszt', 'Mozart':'莫扎特 Mozart', 'Schumann':'舒曼 Schumann', 'Schubert':'舒伯特 Schubert',
+  'Tchaikovsky':'柴可夫斯基 Tchaikovsky', 'Grieg':'格里格 Grieg', 'Mendelssohn':'门德尔松 Mendelssohn',
+  'Rachmaninoff':'拉赫玛尼诺夫 Rachmaninoff', 'Brahms':'勃拉姆斯 Brahms', 'Haydn':'海顿 Haydn', 'Ravel':'拉威尔 Ravel',
+  'Burgmueller':'布格缪勒 Burgmüller', 'Clementi':'克莱门蒂 Clementi'
+};
+
+const CURATED_ABC_JS = [
+  { source:'abc', id:'abc_canon_in_d', title:'D大调卡农 Canon in D (主题)', artist:'帕赫贝尔 Pachelbel', badge:'ABC 经典曲谱', format:'ABC',
+    abc:"X:4\\nT:D大调卡农 Canon in D\\nM:4/4\\nL:1/8\\nQ:1/4=72\\nK:D\\nf4 e4 | d4 c4 | B4 A4 | B4 c4 | d2 f2 a2 g2 | f2 d2 f2 e2 | d2 B2 d2 a2 | g2 b2 a2 g2 | f2 d2 e2 c'2 | d'2 f'2 a'2 a2 | b2 g2 a2 f2 | d2 d'2 d'3 c' | d'8 |]" },
+  { source:'abc', id:'abc_greensleeves', title:'绿袖子 Greensleeves', artist:'英国传统民谣', badge:'ABC 民谣曲谱', format:'ABC',
+    abc:"X:1\\nT:绿袖子 Greensleeves\\nM:4/4\\nL:1/4\\nQ:1/4=84\\nK:Amin\\nA c d | e3/2 f/ e d | B G3/2 A/ B | c A A3/2 ^G/ | A B ^G E | e3/2 f/ e d | B G3/2 A/ B | c B ^G ^F | E2 A2 | g2 g3/2 f/ | e d B3/2 A/ | c2 A3/2 ^G/ | A B ^G E | g2 g3/2 f/ | e d B3/2 G/ | c B ^G ^F | A4 |]" },
+  { source:'abc', id:'abc_scarborough', title:'斯卡布罗集市 Scarborough Fair', artist:'凯尔特传统民谣', badge:'ABC 民谣曲谱', format:'ABC',
+    abc:"X:2\\nT:斯卡布罗集市 Scarborough Fair\\nM:4/4\\nL:1/4\\nQ:1/4=88\\nK:Dmin\\nD2 D A | A2 E3/2 F/ | E D3 | z2 A c | d2 c A | B G A2 | A4 | z2 d2 | d2 d c | A2 A G | F D3 | z2 D A | G2 F E | D C D2 | D4 | z4 |]" },
+  { source:'abc', id:'abc_auld_lang_syne', title:'友谊地久天长 Auld Lang Syne', artist:'苏格兰传统民歌', badge:'ABC 民谣曲谱', format:'ABC',
+    abc:"X:3\\nT:友谊地久天长 Auld Lang Syne\\nM:4/4\\nL:1/4\\nQ:1/4=86\\nK:F\\nC F3/2 F/ F A | G3/2 F/ G A | F3/2 F/ A c | d3 d | c3/2 A/ A F | G3/2 F/ G A | F3/2 D/ D C | F3 d | c3/2 A/ A F | G3/2 F/ G d | c3/2 A/ A c | d3 f | c3/2 A/ A F | G3/2 F/ G A | F3/2 D/ D C | F4 |]" }
+];
+
+function openScoreHubModal() {
+  openModal('scoreHubModal');
+  runScoreHubSearch();
+}
+
+function setScoreHubCategory(cat) {
+  scoreHubCategory = cat;
+  ['all', 'pop909', 'classical', 'abc'].forEach(c => {
+    const el = document.getElementById('hubcat_' + c);
+    if (el) el.classList.toggle('on', c === cat);
+  });
+  runScoreHubSearch();
+}
+
+function quickScoreHubSearch(kw, cat) {
+  const inp = document.getElementById('scoreHubSearchInput');
+  if (inp) inp.value = kw;
+  setScoreHubCategory(cat || 'all');
+}
+
+function onScoreHubQueryInput() {
+  if (scoreHubDebounce) clearTimeout(scoreHubDebounce);
+  scoreHubDebounce = setTimeout(runScoreHubSearch, 220);
+}
+
+function searchLocalScoreCatalogJS(query, category, limit = 36) {
+  const q = (query || '').trim().toLowerCase();
+  const tokens = q.split(/[\\s·\\-_/]+/).filter(Boolean);
+  const featuredPop = new Set(['063','074','194','224','220','609','067','844','019','149','197','437','215','099','026','124','242','368']);
+  const matchSc = (hay, title, artist) => {
+    if (!tokens.length) return 1;
+    let s = 0;
+    for (const tk of tokens) {
+      if (!hay.includes(tk)) return 0;
+      s += (title.toLowerCase() === tk || artist.toLowerCase() === tk) ? 50 : 12;
+    }
+    return s;
+  };
+  const out = [];
+  if (category === 'all' || category === 'pop909') {
+    const hits = [];
+    (SCORE_CATALOG_RAW.pop909 || []).forEach(r => {
+      const sid = String(r[0]).padStart(3, '0'), title = String(r[1]), artist = String(r[2]);
+      const ms = matchSc(`${title} ${artist}`.toLowerCase(), title, artist);
+      if (ms > 0) hits.push([ms + (featuredPop.has(sid) ? 20 : 0), {
+        source: 'pop909', id: 'pop909_' + sid, popId: sid, title, artist,
+        badge: 'POP909 三轨精编+和弦', format: 'MID',
+        downloadUrl: `https://cdn.jsdelivr.net/gh/music-x-lab/POP909-Dataset@master/POP909/${sid}/${sid}.mid`
+      }]);
+    });
+    hits.sort((a, b) => b[0] - a[0]);
+    out.push(...hits.slice(0, category === 'pop909' ? limit : 16).map(x => x[1]));
+  }
+  if (category === 'all' || category === 'classical') {
+    const hits = [];
+    (SCORE_CATALOG_RAW.classical_paths || []).forEach(rp => {
+      const parts = String(rp).split('/');
+      const comp = parts[1] || 'Classical', fn = parts[parts.length - 1];
+      const sk = `${comp}/${fn}`;
+      const [niceT, prio] = CLASSICAL_TITLES_JS[sk] || [`${fn.replace(/\\.mid$/i, '').replace(/_/g, ' ')} (${comp})`, 10];
+      const artist = COMPOSER_CN_JS[comp] || comp;
+      const ms = matchSc(`${niceT} ${artist} ${rp}`.toLowerCase(), niceT, artist);
+      if (ms > 0) hits.push([ms + prio, {
+        source: 'classical', id: 'cls_' + sk.replace(/[^a-z0-9]+/gi, '_').toLowerCase(),
+        relPath: rp, title: niceT, artist, badge: '古典双轨原谱', format: 'MID',
+        downloadUrl: `https://cdn.jsdelivr.net/gh/cheriell/ClassicalPianoMIDI-dataset@main/${rp}`
+      }]);
+    });
+    hits.sort((a, b) => b[0] - a[0]);
+    out.push(...hits.slice(0, category === 'classical' ? limit : 14).map(x => x[1]));
+  }
+  if (category === 'all' || category === 'abc') {
+    CURATED_ABC_JS.forEach(it => {
+      if (matchSc(`${it.title} ${it.artist}`.toLowerCase(), it.title, it.artist) > 0) out.push(it);
+    });
+  }
+  return out.slice(0, limit);
+}
+
+async function runScoreHubSearch() {
+  const q = (document.getElementById('scoreHubSearchInput')?.value || '').trim();
+  const box = document.getElementById('scoreHubResultsContainer');
+  const tag = document.getElementById('scoreHubCountTag');
+  if (!box) return;
+
+  let items = searchLocalScoreCatalogJS(q, scoreHubCategory, 36);
+  renderScoreHubResults(items);
+
+  if (window.location.protocol.startsWith('http') && !window.PianoScoreNative) {
+    try {
+      const r = await fetch(`/api/score_hub/search?q=${encodeURIComponent(q)}&category=${encodeURIComponent(scoreHubCategory)}`);
+      if (r.ok) {
+        const d = await r.json();
+        if (Array.isArray(d.items)) {
+          items = d.items;
+          renderScoreHubResults(items);
+        }
+      }
+    } catch (_) {}
+  } else if (q && /[a-zA-Z]{2,}/.test(q) && (scoreHubCategory === 'all' || scoreHubCategory === 'abc')) {
+    try {
+      const r = await fetch(`https://thesession.org/tunes/search?q=${encodeURIComponent(q)}&format=json&perpage=6`);
+      if (r.ok) {
+        const d = await r.json();
+        (d.tunes || []).forEach(t => {
+          items.push({
+            source: 'thesession', id: 'sess_' + t.id, sessionId: t.id,
+            title: t.name, artist: `World Folk · ${t.type || 'tune'}`,
+            badge: 'TheSession ABC 谱', format: 'ABC',
+            downloadUrl: `https://thesession.org/tunes/${t.id}?format=abc`
+          });
+        });
+        renderScoreHubResults(items);
+      }
+    } catch (_) {}
+  }
+  if (tag) tag.textContent = `找到 ${items.length} 首现成谱`;
+}
+
+function renderScoreHubResults(items) {
+  const box = document.getElementById('scoreHubResultsContainer');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!items.length) {
+    box.innerHTML = '<div class="lan-empty">未搜到匹配的现成谱面，可换个关键词（如歌手名「周杰伦」「肖邦」）或在下方粘贴谱面直链导入。</div>';
+    return;
+  }
+  items.forEach(it => {
+    const card = document.createElement('div');
+    card.className = 'online-card';
+    const meta = document.createElement('div');
+    meta.className = 'oc-meta';
+    const b = document.createElement('b');
+    b.textContent = `${it.title} · ${it.artist}`;
+    const sm = document.createElement('small');
+    sm.textContent = `🎼 ${it.badge} · 整首双行谱 (${it.format})`;
+    meta.appendChild(b);
+    meta.appendChild(sm);
+    card.appendChild(meta);
+
+    const acts = document.createElement('div');
+    acts.className = 'oc-actions';
+    if (it.downloadUrl) {
+      const dlA = document.createElement('a');
+      dlA.className = 'btn';
+      dlA.href = it.downloadUrl;
+      dlA.target = '_blank';
+      dlA.rel = 'noopener';
+      dlA.textContent = `⬇ 原谱.${it.format.toLowerCase()}`;
+      acts.appendChild(dlA);
+    }
+    const impBtn = document.createElement('button');
+    impBtn.className = 'btn gold';
+    impBtn.textContent = '🎹 一键导入跟弹';
+    impBtn.onclick = () => importScoreHubItem(it, impBtn);
+    acts.appendChild(impBtn);
+    card.appendChild(acts);
+    box.appendChild(card);
+  });
+}
+
+async function fetchWithMirrorFallbackJS(urls) {
+  let lastErr = null;
+  for (const u of urls) {
+    try {
+      const r = await fetch(u, { mode: 'cors' });
+      if (r.ok) return r;
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('网络下载谱面失败');
+}
+
+async function importScoreHubItem(item, btnEl) {
+  const origTxt = btnEl.textContent;
+  btnEl.disabled = true;
+  btnEl.textContent = '⏳ 正在拉取全谱…';
+  try {
+    if (window.location.protocol.startsWith('http') && !window.PianoScoreNative) {
+      const res = await fetch('/api/score_hub/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.score) throw new Error(data.error || '导入失败');
+      registerImportedBundle(data.song_id, data.score, data.c_major);
+      closeModal('scoreHubModal');
+      return;
+    }
+
+    // Direct Client-Side CORS Import for Standalone Offline HTML & Android APK!
+    const fullTitle = `${item.title} · ${item.artist}`;
+    let rawScore = null;
+    if (item.source === 'pop909') {
+      const sid = item.popId;
+      const bases = [
+        `https://cdn.jsdelivr.net/gh/music-x-lab/POP909-Dataset@master/POP909/${sid}`,
+        `https://raw.githubusercontent.com/music-x-lab/POP909-Dataset/master/POP909/${sid}`
+      ];
+      const [midRes, beatRes, keyRes, lrcHits] = await Promise.all([
+        fetchWithMirrorFallbackJS(bases.map(b => `${b}/${sid}.mid`)),
+        fetchWithMirrorFallbackJS(bases.map(b => `${b}/beat_midi.txt`)).catch(() => null),
+        fetchWithMirrorFallbackJS(bases.map(b => `${b}/key_audio.txt`)).catch(() => null),
+        fetchLrclibClientDirect(`${item.title} ${item.artist}`, 3).catch(() => [])
+      ]);
+      const midBuf = await midRes.arrayBuffer();
+      const extra = {};
+      if (beatRes) {
+        const bTxt = await beatRes.text();
+        const dbLine = bTxt.split(/\\r?\\n/).find(l => parseFloat(l.trim().split(/\\s+/)[2] || '0') >= 0.5);
+        if (dbLine) extra.firstDownbeatS = parseFloat(dbLine.trim().split(/\\s+/)[0]);
+      }
+      if (keyRes) {
+        const kTxt = await keyRes.text();
+        const kp = (kTxt.trim().split(/\\s+/)[2] || '').split(':');
+        const noteMap = {'C':0,'C#':1,'Db':1,'D':2,'D#':3,'Eb':3,'E':4,'F':5,'F#':6,'Gb':6,'G':7,'G#':8,'Ab':8,'A':9,'A#':10,'Bb':10,'B':11};
+        if (noteMap[kp[0]] !== undefined) {
+          extra.keyRootPc = noteMap[kp[0]];
+          extra.keyMinor = (kp[1] || '').toLowerCase().startsWith('min');
+        }
+      }
+      if (lrcHits && lrcHits[0]) extra.syncedLyrics = lrcHits[0].syncedLyrics || lrcHits[0].plainLyrics || '';
+      rawScore = parseMidiToScore(midBuf, fullTitle, extra);
+    } else if (item.source === 'classical') {
+      const rp = item.relPath;
+      const res = await fetchWithMirrorFallbackJS([
+        `https://cdn.jsdelivr.net/gh/cheriell/ClassicalPianoMIDI-dataset@main/${rp}`,
+        `https://raw.githubusercontent.com/cheriell/ClassicalPianoMIDI-dataset/main/${rp}`
+      ]);
+      rawScore = parseMidiToScore(await res.arrayBuffer(), fullTitle, null);
+    } else if (item.source === 'abc') {
+      rawScore = parseAbcToScoreJS(item.abc, fullTitle);
+    } else if (item.source === 'thesession') {
+      const r = await fetch(`https://thesession.org/tunes/${item.sessionId}?format=json`);
+      const d = await r.json();
+      const s0 = (d.settings || [])[0];
+      if (!s0) throw new Error('未找到 ABC 内容');
+      const abcFull = `X:1\\nT:${d.name}\\nM:4/4\\nL:1/8\\nQ:1/4=108\\nK:${s0.key || 'Dmaj'}\\n${s0.abc}\\n`;
+      rawScore = parseAbcToScoreJS(abcFull, fullTitle);
+    }
+    if (!rawScore) throw new Error('未知谱库来源');
+    registerImportedBundle('hub_' + item.id, rawScore, null);
+    closeModal('scoreHubModal');
+  } catch (e) {
+    alert('导入在线谱面失败: ' + (e.message || e));
+  } finally {
+    btnEl.disabled = false;
+    btnEl.textContent = origTxt;
+  }
+}
+
+async function importDirectScoreUrl() {
+  const inp = document.getElementById('directScoreUrlInput');
+  const url = (inp?.value || '').trim();
+  if (!url) { alert('请先粘贴 .mid / .mxl / .musicxml / .abc 公开谱面直链 URL'); return; }
+  const btn = document.getElementById('directScoreUrlBtn');
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ 正在解析…';
+  try {
+    if (window.location.protocol.startsWith('http') && !window.PianoScoreNative) {
+      const res = await fetch('/api/import_score_url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ score_url: url })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.score) throw new Error(data.error || '拉取失败');
+      registerImportedBundle(data.song_id, data.score, data.c_major);
+      closeModal('scoreHubModal');
+      return;
+    }
+    const r = await fetch(url, { mode: 'cors' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const buf = await r.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    const fname = decodeURIComponent(url.split('?')[0].split('/').pop() || 'remote_score');
+    const stem = fname.replace(/\\.[^.]+$/, '');
+    let raw = null;
+    if (u8[0] === 0x4D && u8[1] === 0x54) raw = parseMidiToScore(buf, stem, null);
+    else if (u8[0] === 0x50 && u8[1] === 0x4B) raw = parseMusicXMLToScore(await unpackMxlZipBufferJS(buf), stem);
+    else if (/\\.abc$/i.test(fname)) raw = parseAbcToScoreJS(new TextDecoder('utf-8').decode(u8), stem);
+    else raw = parseMusicXMLToScore(new TextDecoder('utf-8').decode(u8), stem);
+    registerImportedBundle('urlscore_' + Date.now(), raw, null);
+    closeModal('scoreHubModal');
+  } catch (e) {
+    alert('直链谱面导入失败: ' + (e.message || e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
 }
 
 // ============================================================================
@@ -5290,9 +6286,19 @@ window.addEventListener('DOMContentLoaded', initApp);
 """
 
 
+def _get_compact_catalog_json() -> str:
+    if sl.CATALOG_PATH.is_file():
+        return sl.CATALOG_PATH.read_text(encoding='utf-8').strip()
+    return '{"pop909":[],"classical_paths":[]}'
+
+
 @app.route('/')
 def index():
-    html = MOBILE_APP_HTML_TEMPLATE.replace('__EMBEDDED_LIBRARY_JSON__', '{}')
+    html = (
+        MOBILE_APP_HTML_TEMPLATE
+        .replace('__EMBEDDED_LIBRARY_JSON__', '{}')
+        .replace('__SCORE_CATALOG_JSON__', _get_compact_catalog_json())
+    )
     return render_template_string(html)
 
 
@@ -5317,7 +6323,11 @@ def build_standalone_offline_html(
     target_html = out_path or OFFLINE_HTML_PATH
     target_html.parent.mkdir(parents=True, exist_ok=True)
     embedded_json = json.dumps(embedded, ensure_ascii=False, separators=(',', ':'))
-    standalone_html = MOBILE_APP_HTML_TEMPLATE.replace('__EMBEDDED_LIBRARY_JSON__', embedded_json)
+    standalone_html = (
+        MOBILE_APP_HTML_TEMPLATE
+        .replace('__EMBEDDED_LIBRARY_JSON__', embedded_json)
+        .replace('__SCORE_CATALOG_JSON__', _get_compact_catalog_json())
+    )
     target_html.write_text(standalone_html, encoding='utf-8')
     print(f'[Offline App Builder] Saved standalone offline mobile app -> {target_html} ({target_html.stat().st_size / 1024:.1f} KB)', flush=True)
     return target_html

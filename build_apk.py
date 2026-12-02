@@ -114,8 +114,8 @@ def _generate_app_icon_locked(out_png: Path, size_px: int = 192) -> None:
 ANDROID_MANIFEST_XML = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="studio.pianoscore.app"
-    android:versionCode="30"
-    android:versionName="3.0.0">
+    android:versionCode="31"
+    android:versionName="3.1.0">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -783,7 +783,7 @@ def build_apk(force_retranscribe: bool = True, clean_release: bool = False) -> P
     if clean_release:
         DIST_DIR.mkdir(parents=True, exist_ok=True)
         html_out = DIST_DIR / 'PianoScore_Mobile_Offline_App.html'
-        final_apk = DIST_DIR / 'PianoScore_Studio_v3.0.0.apk'
+        final_apk = DIST_DIR / 'PianoScore_Studio_v3.1.0.apk'
     else:
         html_out = studio_app.OFFLINE_HTML_PATH
         final_apk = studio_app.APK_OUTPUT_PATH

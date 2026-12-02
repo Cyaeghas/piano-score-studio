@@ -164,6 +164,61 @@ class TestPianoScoreStudio(unittest.TestCase):
         self.assertEqual(len(entries), 3)
         self.assertAlmostEqual(tr.detect_chorus_start_from_lrc(entries, 259.0), 58.53, places=2)
 
+    def test_online_score_hub_and_lossless_importers(self) -> None:
+        import io
+        import zipfile
+        import app as studio_app
+        import score_library as sl
+
+        # 1. Verify catalog search (POP909 909 Chinese pop + 337 Classical + Curated ABC)
+        pop_hits = sl.search_online_scores('周杰伦', category='pop909')
+        self.assertGreaterEqual(len(pop_hits), 15)
+        cls_hits = sl.search_online_scores('致爱丽丝', category='classical')
+        self.assertGreaterEqual(len(cls_hits), 1)
+        abc_hits = sl.search_online_scores('绿袖子', category='abc')
+        self.assertGreaterEqual(len(abc_hits), 1)
+
+        # 2. Verify lossless MIDI round-trip importer (two-hand + exact 4.0-beat bars)
+        mid_bytes = ex.export_midi(self.score, difficulty='original')
+        sc_mid = sl.parse_midi_bytes_to_score(mid_bytes, fallback_title='Roundtrip MIDI')
+        self.assertGreaterEqual(sc_mid['n_measures'], 4)
+        for m in sc_mid['arrangements']['original']:
+            self.assertAlmostEqual(sum(e['duration_beats'] for e in m['right_hand']), 4.0, places=6)
+            self.assertAlmostEqual(sum(e['duration_beats'] for e in m['left_hand']), 4.0, places=6)
+
+        # 3. Verify compressed .mxl (ZIP) MusicXML lossless importer
+        xml_str = ex.export_musicxml(self.score, difficulty='original')
+        mxl_buf = io.BytesIO()
+        with zipfile.ZipFile(mxl_buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('META-INF/container.xml', (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<container><rootfiles><rootfile full-path="score.musicxml"/></rootfiles></container>'
+            ))
+            zf.writestr('score.musicxml', xml_str)
+        sc_mxl = sl.import_score_bytes_auto(mxl_buf.getvalue(), filename='demo.mxl')
+        self.assertEqual(sc_mxl['n_measures'], self.score['n_measures'])
+        for m in sc_mxl['arrangements']['original']:
+            self.assertAlmostEqual(sum(e['duration_beats'] for e in m['right_hand']), 4.0, places=6)
+
+        # 4. Verify ABC notation importer
+        sc_abc = sl.parse_abc_to_score(sl.CURATED_FOLK_ABC[0]['abc'])
+        self.assertGreaterEqual(sc_abc['n_measures'], 12)
+        self.assertEqual(sc_abc['key']['key_name'], 'A Minor')
+
+        # 5. Verify Flask API routes for Score Hub & File Import
+        client = studio_app.app.test_client()
+        r_hub = client.get('/api/score_hub/search?q=肖邦&category=classical')
+        self.assertEqual(r_hub.status_code, 200)
+        self.assertGreaterEqual(len(r_hub.get_json().get('items', [])), 10)
+
+        r_imp = client.post(
+            '/api/import_score_file',
+            data={'file': (io.BytesIO(mxl_buf.getvalue()), 'test_upload.mxl')},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(r_imp.status_code, 200)
+        self.assertIn('score', r_imp.get_json())
+
 
 if __name__ == '__main__':
     unittest.main()

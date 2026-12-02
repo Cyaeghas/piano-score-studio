@@ -62,9 +62,13 @@
   - **内屏展开**：支持 **「左谱右琴」双页书本谱架模式** 与 **「上谱下琴」无级拖拽分屏**，利用铰链区域自然分栏，合上/展开屏幕丝滑切换不中断播放。
 - **局域网免固定 IP 自动发现**：内置 UDP `5081` 广播 + 多播（`239.255.80.80`）+ WebRTC 子网并发探测，手机与电脑连接同一 Wi-Fi 或热点后点击 **「搜索电脑」** 即可自动发现曲库并一键离线同步到手机。
 
-### 5. 📄 出版级多格式导出与离线运行
+### 5. 📄 在线现成琴谱库 (`v3.1` 新增) + 全格式无损导入与出版级导出
+- **🎼 在线现成琴谱库一键导入跟弹**：
+  - **POP909 华语流行三轨精编钢琴库（909 首）**：涵盖周杰伦、陈奕迅、林俊杰、邓丽君、王菲、张学友等经典华语金曲，由专业乐手按录音室原曲人工编配（含独立 `MELODY` 主旋律轨、`BRIDGE` 前奏/间奏轨、`PIANO` 真实左手钢琴伴奏轨及斜杠转位和弦标注），导入时**自动联网匹配 LRCLIB 整首时间轴同步歌词**；
+  - **古典钢琴名曲双轨原谱库（337 首）**：涵盖巴赫、贝多芬（《致爱丽丝》《月光》《悲怆》）、肖邦、莫扎特、德彪西、李斯特、舒曼、柴可夫斯基等完整双轨独奏 MIDI；
+  - **世界民谣 / ABC 实时谱库**：内置《D大调卡农》《绿袖子》《斯卡布罗集市》并对接开放 **TheSession** 2 万+ ABC 曲库实时检索，同时支持直接粘贴任意网页公开 `.mid / .mxl / .musicxml / .abc` 直链一键解析。
 - **内置公版示范曲开箱即用**：默认预置无版权公有领域示范编配曲 **《茉莉花 · 江南传统民歌》** 与 **《欢乐颂 Ode to Joy · 贝多芬》**，克隆或安装 APK 后零配置即可直接体验完整功能。
-- **全能导入与导出**：支持直接导入 `.musicxml / .mid / .pianoscore.json / .flac / .mp3 / .wav`，并可一键导出 **多页矢量 A4 PDF 琴谱**、**MusicXML 3.1**（兼容 MuseScore / Sibelius / Finale）、**Standard MIDI Format 1**（含 CC64 延音踏板轨）、**WAV 三角钢琴示范音频**与 **`.pianoscore.json` 跨端谱面包**。
+- **全能整首无损导入与多格式导出**：支持无损导入整首 **`.mxl`（MuseScore 压缩包）**、**`.musicxml / .xml`**、双轨 **`.mid / .midi`**、**`.abc`**、**`.pianoscore.json`** 及音频文件，并可一键导出 **多页矢量 A4 PDF 琴谱**、**MusicXML 3.1**、**Standard MIDI Format 1**（含 CC64 延音踏板轨）、**WAV 三角钢琴示范音频**与 **`.pianoscore.json` 跨端谱面包**。
 
 ---
 
@@ -90,8 +94,8 @@ flowchart LR
 
 ### 方式一：直接下载免配置安装包（推荐手机用户体验）
 前往 [**GitHub Releases**](https://github.com/Cyaeghas/piano-score-studio/releases) 页面下载最新版本：
-- **`PianoScore_Studio_v3.0.0.apk`**：原生签名 Android 安装包（Android 7.0+，支持离线选歌导入、折叠屏自适应、局域网曲库同步与原生 PDF 打印导出）。
-- **`PianoScore_Mobile_Offline_App.html`**：单文件 100% 离线网页版，手机或电脑浏览器双击即可直接打开弹奏与转谱。
+- **`PianoScore_Studio_v3.1.0.apk`**：原生签名 Android 安装包（Android 7.0+，内置在线搜谱库、离线音频/乐谱导入、折叠屏自适应、局域网曲库同步与原生 PDF 打印导出）。
+- **`PianoScore_Mobile_Offline_App.html`**：单文件离线/在线双模网页版，手机或电脑浏览器双击即可直接打开弹奏、搜现成谱与音频转谱。
 
 ### 方式二：在电脑端源码运行（支持 FFmpeg 高精度无损整曲转谱与局域网同步）
 
@@ -161,7 +165,9 @@ python -m unittest discover -s . -p "test_*.py" -v
 
 ```text
 piano-score-studio/
-├── app.py                     # Flask/PWA 服务端、SVG 大谱表渲染、60fps 瀑布流、三角钢琴音源与折叠屏前端
+├── app.py                     # Flask/PWA 服务端、SVG 大谱表渲染、60fps 瀑布流、在线谱库与折叠屏前端
+├── score_library.py           # 在线琴谱检索 (POP909/古典/ABC) 与整首 .mid/.mxl/.musicxml/.abc 无损导入引擎
+├── score_catalog.json         # 轻量级公开曲谱元数据目录索引 (909 首华语流行 + 337 首古典名曲)
 ├── transcriber.py             # 全曲立体声 HPSS、人声/器乐双流提取、七和弦/斜杠低音解码、5种伴奏织体与 DP 指法引擎
 ├── exporters.py               # 多页矢量 A4 PDF/PNG 制谱、MusicXML 3.1、双轨 MIDI (含踏板)、物理建模 WAV 与 QR 生成器
 ├── demo_scores.py             # 内置无版权公有领域多段落示范曲（《茉莉花》、《欢乐颂》）
