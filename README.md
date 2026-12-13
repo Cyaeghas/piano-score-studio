@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <b>整首流行音乐转钢琴独奏谱 · 五线谱 + 简谱 + 人体工学指法 + 同步歌词排版 · 60 FPS 瀑布流跟弹 · 折叠屏原生 Android 应用</b><br>
-  <i>Full-Song Pop-to-Piano Sheet Music Transcriber, Grand Staff + Jianpu + Biomechanical Fingering Engraver, Waterfall Trainer &amp; Foldable Android App</i>
+  <b>整首流行音乐转钢琴独奏谱 · 五线谱 + 简谱 + 人体工学指法 + 同步歌词排版 · 60 FPS 瀑布流跟弹 · 声乐简谱唱名粤拼练唱与实时音准仪 · 折叠屏原生 Android 应用</b><br>
+  <i>Full-Song Pop-to-Piano Sheet Music Transcriber, Vocal Solfège &amp; Jyutping Singing Studio with Real-Time Pitch Monitor, 60 FPS Waterfall Trainer &amp; Foldable Android App</i>
 </p>
 
 ---
@@ -19,6 +19,10 @@
 
 <p align="center">
   <img src="docs/screenshots/hero_book_mode.png" width="92%" alt="琴谱工坊 宽屏/折叠屏内屏演练台预览">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/vocal_studio_demo.png" width="92%" alt="v3.2 声乐练唱工作台：逐字简谱唱名、实时音准仪与换气提示">
 </p>
 
 <table>
@@ -70,6 +74,14 @@
 - **内置公版示范曲开箱即用**：默认预置无版权公有领域示范编配曲 **《茉莉花 · 江南传统民歌》** 与 **《欢乐颂 Ode to Joy · 贝多芬》**，克隆或安装 APK 后零配置即可直接体验完整功能。
 - **全能整首无损导入与多格式导出**：支持无损导入整首 **`.mxl`（MuseScore 压缩包）**、**`.musicxml / .xml`**、双轨 **`.mid / .midi`**、**`.abc`**、**`.pianoscore.json`** 及音频文件，并可一键导出 **多页矢量 A4 PDF 琴谱**、**MusicXML 3.1**、**Standard MIDI Format 1**（含 CC64 延音踏板轨）、**WAV 三角钢琴示范音频**与 **`.pianoscore.json` 跨端谱面包**。
 
+### 6. 🎤 声乐练唱工作台与实时麦克风音准仪 (`v3.2` 新增)
+- **双模式无缝联动（`🎹 钢琴` ⇄ `🎤 声乐`）**：顶栏一键切换钢琴演练与声乐练唱，同曲目自动双向跳转，折叠屏内/外屏与桌面端自适应排版，支持一键打印/导出声乐简谱 PDF。
+- **逐字简谱 + 唱名 + 粤拼 + 课堂对照**：
+  - 逐字呈现简谱数字（含高低八度圆点、`♯/♭` 变音、`~` 待听辨标记、一字多音连唱）、首调唱名（`do/re/mi/fa/sol/la/si`）、歌词、粤语歌曲 **粤拼（Jyutping）** 以及可选的 **旧谱差异对照 / 逐句发声提示 / 换气口标记 / 老师讲解录音卡片**。
+  - **点字听单音**、**▶ 听谱（泛音钢琴参考音 + 逐字亮灯）**、**🎧 原唱（按精确时间戳切片并支持 `0.65×–1.0×` 变速不变调，PC/局域网自动直连无损原曲，离线模式可选本地音频）**、**🎓 课堂录音回放**、原音区/高八度对照与单句循环。
+- **🎙️ 实时 YIN 麦克风音准仪**：支持电脑端 USB 麦克风/耳返与 Android 手机麦克风实时采音，按当前歌曲首调（支持曲中转调段落）实时显示唱出的 **简谱数字 + 唱名 + 音名 + 频率 + 音分偏移仪（`-50¢ ~ +50¢`）** 与 **60 FPS 音高曲线**，点谱中任意字可即时锁定金色目标音线。
+- **无限扩展与离线导入**：自动扫描本机 `~/音乐/声乐练习`（或环境变量 `PIANOSCORE_VOCAL_DIR`）中的交互式声乐 `.html` 与 `.vocalscore.json`，也支持在 Android APK 内 **100% 离线导入**新声乐谱并通过局域网与钢琴曲库一并同步。
+
 ---
 
 ## 🏗️ 算法与架构流水线 · Architecture
@@ -94,8 +106,8 @@ flowchart LR
 
 ### 方式一：直接下载免配置安装包（推荐手机用户体验）
 前往 [**GitHub Releases**](https://github.com/Cyaeghas/piano-score-studio/releases) 页面下载最新版本：
-- **`PianoScore_Studio_v3.1.0.apk`**：原生签名 Android 安装包（Android 7.0+，内置在线搜谱库、离线音频/乐谱导入、折叠屏自适应、局域网曲库同步与原生 PDF 打印导出）。
-- **`PianoScore_Mobile_Offline_App.html`**：单文件离线/在线双模网页版，手机或电脑浏览器双击即可直接打开弹奏、搜现成谱与音频转谱。
+- **`PianoScore_Studio_v3.2.0.apk`**：原生签名 Android 安装包（Android 7.0+，内置钢琴+声乐双工作台、实时麦克风音准仪、在线搜谱库、离线音频/乐谱/声乐 HTML 导入、折叠屏自适应、局域网双库同步与原生 PDF 打印导出）。
+- **`PianoScore_Mobile_Offline_App.html`**：单文件离线/在线双模网页版，手机或电脑浏览器双击即可直接打开练琴、练声、搜现成谱与音频转谱。
 
 ### 方式二：在电脑端源码运行（支持 FFmpeg 高精度无损整曲转谱与局域网同步）
 
@@ -165,15 +177,16 @@ python -m unittest discover -s . -p "test_*.py" -v
 
 ```text
 piano-score-studio/
-├── app.py                     # Flask/PWA 服务端、SVG 大谱表渲染、60fps 瀑布流、在线谱库与折叠屏前端
+├── app.py                     # Flask/PWA 服务端、SVG 大谱表渲染、60fps 瀑布流、声乐练唱工作台与折叠屏前端
+├── vocal_library.py           # 声乐简谱/唱名/粤拼/课堂复盘解析引擎、公版声乐示范与本地声乐目录自发现
 ├── score_library.py           # 在线琴谱检索 (POP909/古典/ABC) 与整首 .mid/.mxl/.musicxml/.abc 无损导入引擎
 ├── score_catalog.json         # 轻量级公开曲谱元数据目录索引 (909 首华语流行 + 337 首古典名曲)
 ├── transcriber.py             # 全曲立体声 HPSS、人声/器乐双流提取、七和弦/斜杠低音解码、5种伴奏织体与 DP 指法引擎
 ├── exporters.py               # 多页矢量 A4 PDF/PNG 制谱、MusicXML 3.1、双轨 MIDI (含踏板)、物理建模 WAV 与 QR 生成器
 ├── demo_scores.py             # 内置无版权公有领域多段落示范曲（《茉莉花》、《欢乐颂》）
 ├── cli.py                     # 命令行批量/单曲转谱与多格式打包工具
-├── build_apk.py               # 纯命令行 Android APK 编译、资源打包、R8/D8 字节码转换与 v2/v3 签名工具
-├── test_piano_score_studio.py # 自动化单元测试套件（拍数守恒、跨度人体工学、移调、MusicXML/MIDI 结构与接口校验）
+├── build_apk.py               # 纯命令行 Android APK 编译、麦克风权限/原生桥接、D8 字节码转换与 v2/v3 签名工具
+├── test_piano_score_studio.py # 自动化单元测试套件（拍数守恒、指法、移调、声乐解析导入与 API 校验）
 ├── requirements.txt           # Python 依赖清单
 └── LICENSE                    # GNU General Public License v3.0 (GPL-3.0)
 ```
@@ -182,11 +195,12 @@ piano-score-studio/
 
 ## 🌍 English Overview
 
-**Piano Score Studio (`琴谱工坊`)** is an open-source, end-to-end **Full-Song Pop-to-Piano Transcription, Arrangement, Engraving, and Interactive Practice Suite**:
+**Piano Score Studio (`琴谱工坊`)** is an open-source, end-to-end **Full-Song Pop-to-Piano Transcription, Vocal Singing Practice Studio, Engraving, and Foldable Practice Suite**:
 
 - **Full-Song Dual-Stream Transcription (`transcriber.py`)**: Converts complete stereo songs (`0:00` Intro → Outro) into playable solo piano arrangements in two difficulties (*Easy* & *Original*) and two key modes (*Original Key* & *1=C White-Key*). Combines Mid/Side vocal formant salience with full-stereo instrumental salience (capturing intros, interludes, and phrase-end fills), 16th-note rhythmic resolution, `maj7/m7/7/sus4` + slash-bass harmony (`C/E`, `G/B`, `Am7/G`), and 5 section-aware left-hand accompaniment textures strictly within a 1-octave hand span.
+- **Vocal Practice Studio & Real-Time YIN Pitch Monitor (`vocal_library.py` & `app.py`)**: Per-character numbered Jianpu, movable-do Solfège, optional Cantonese Jyutping, pitch-diff comparison, breath markers, coaching cues, per-phrase audio slicing (`0.65×–1.0×`), live microphone YIN pitch tracking with target-note guide line, and offline HTML/JSON vocal sheet importing.
 - **Grand Staff + Jianpu + Ergonomic DP Fingering + Synced Lyrics (`exporters.py` & `app.py`)**: Solves biomechanical right/left-hand fingerings via Viterbi Dynamic Programming, auto-fetches millisecond-synced `[mm:ss.xx]` `.lrc` lyrics via the open **LRCLIB** API, and engraves multi-page vector A4 PDFs, MusicXML 3.1, Standard MIDI Format 1 (with CC64 sustain pedal), and WAV audio.
-- **Interactive 60 FPS Waterfall & Foldable Android App (`build_apk.py`)**: Features a Concert Grand Piano WebAudio synthesizer with sustain pedal & hall reverb, adaptive foldable layouts (tested for **vivo X Fold3** inner book mode & outer cover screen), and zero-config UDP/WebRTC LAN device auto-discovery. Ships out-of-the-box with public-domain demo arrangements (*Jasmine Flower 《茉莉花》* and Beethoven's *Ode to Joy 《欢乐颂》*).
+- **Interactive 60 FPS Waterfall & Foldable Android App (`build_apk.py`)**: Features a Concert Grand Piano WebAudio synthesizer with sustain pedal & hall reverb, adaptive foldable layouts (tested for **vivo X Fold3** inner book mode & outer cover screen), and zero-config UDP/WebRTC LAN device auto-discovery syncing both piano & vocal libraries. Ships out-of-the-box with public-domain demo arrangements (*Jasmine Flower 《茉莉花》* and Beethoven's *Ode to Joy 《欢乐颂》*).
 
 ---
 

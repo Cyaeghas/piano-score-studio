@@ -32,10 +32,12 @@ import demo_scores
 import score_library as sl
 import transcriber as tr
 import exporters as ex
+import vocal_library as vl
 
 HERE = Path(__file__).resolve().parent
 OUTPUT_DIR = HERE / 'output'
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+VOCAL_CUSTOM_DIR = OUTPUT_DIR / 'vocal_custom'
 
 
 def _default_music_dir() -> Path:
@@ -143,6 +145,24 @@ def discover_local_presets(music_dir: Path, output_dir: Path) -> list[dict]:
 
 
 PRESET_SONGS = discover_local_presets(MUSIC_DIR, OUTPUT_DIR)
+BUILTIN_VOCAL_SHEETS: dict[str, dict] = vl.get_builtin_public_domain_vocal_sheets()
+VOCAL_STORE: dict[str, dict] = {}
+_VOCAL_LOCK = threading.Lock()
+
+
+def get_all_vocal_sheets(clean_release: bool = False, refresh_local: bool = False) -> dict[str, dict]:
+    """Return vocal practice library (public-domain only for clean_release; local discovered + custom + built-in otherwise)."""
+    if clean_release:
+        return dict(BUILTIN_VOCAL_SHEETS)
+    with _VOCAL_LOCK:
+        if refresh_local or not VOCAL_STORE:
+            discovered = vl.discover_local_vocal_sheets(MUSIC_DIR, PRESET_SONGS, VOCAL_CUSTOM_DIR)
+            for sid, sh in discovered.items():
+                VOCAL_STORE[sid] = sh
+            for sid, sh in BUILTIN_VOCAL_SHEETS.items():
+                VOCAL_STORE.setdefault(sid, sh)
+        ordered = sorted(VOCAL_STORE.values(), key=lambda x: (int(x.get('order', 99)), str(x.get('title', ''))))
+        return {sh['id']: sh for sh in ordered}
 
 
 _VIRTUAL_IFACE_RE = re.compile(r'^(lo|meta|clash|mihomo|tun|utun|tap|wg|tailscale|docker|br-|veth|podman|virbr|flannel|cni)', re.I)
@@ -195,13 +215,15 @@ def get_lan_ip() -> str:
 def _build_discovery_payload(http_port: int | None = None) -> dict:
     port = http_port or SERVER_HTTP_PORT
     songs_cnt = len(SONG_STORE) if SONG_STORE else sum(1 for p in PRESET_SONGS if Path(p['path']).exists())
+    vocal_cnt = len(get_all_vocal_sheets())
     return {
         'service': 'PianoScoreStudio',
-        'version': '2.2',
+        'version': '3.2',
         'hostname': socket.gethostname(),
         'http_port': int(port),
         'ips': get_all_lan_ips(),
         'songs_count': int(songs_cnt),
+        'vocal_count': int(vocal_cnt),
     }
 
 
@@ -387,6 +409,81 @@ def api_all_bundles():
     resp = Response(json.dumps(SONG_STORE, ensure_ascii=False), mimetype='application/json')
     resp.headers['Access-Control-Allow-Origin'] = '*'
     return resp
+
+
+@app.route('/api/vocal_songs')
+def api_vocal_songs():
+    """Lightweight catalog of available vocal practice sheets."""
+    sheets = get_all_vocal_sheets()
+    items = []
+    for sid, sh in sheets.items():
+        items.append({
+            'id': sid,
+            'order': sh.get('order', 99),
+            'title': sh.get('title', sid),
+            'artist': sh.get('artist', ''),
+            'lang': sh.get('lang', '普通话'),
+            'key_label': sh.get('key_label', '1 = C'),
+            'audio_song_id': sh.get('audio_song_id', ''),
+            'audio_filename': sh.get('audio_filename', ''),
+            'is_builtin': bool(sh.get('is_builtin')),
+            'has_jyutping': bool(sh.get('has_jyutping')),
+            'has_compare': bool(sh.get('has_compare')),
+            'has_class_clips': bool(sh.get('has_class_clips')),
+            'rows_count': len(sh.get('rows') or []),
+            'reviews_count': len(sh.get('reviews') or []),
+        })
+    return jsonify({'sheets': items})
+
+
+@app.route('/api/vocal_sheet/<vocal_id>')
+def api_vocal_sheet(vocal_id: str):
+    """Return a single full vocal practice sheet (including rows, clips, and classroom reviews)."""
+    sheets = get_all_vocal_sheets()
+    sh = sheets.get(vocal_id)
+    if not sh:
+        return jsonify({'error': 'Vocal sheet not found'}), 404
+    return jsonify(sh)
+
+
+@app.route('/api/vocal_all')
+def api_vocal_all():
+    """Endpoint allowing the Android APK to one-click sync all vocal practice sheets from PC over Wi-Fi."""
+    sheets = get_all_vocal_sheets()
+    resp = Response(json.dumps(sheets, ensure_ascii=False, separators=(',', ':')), mimetype='application/json')
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    return resp
+
+
+@app.route('/api/import_vocal_html', methods=['POST'])
+def api_import_vocal_html():
+    """Import a GPT-generated vocal practice `.html` or `.vocalscore.json` into the vocal studio."""
+    raw_text = ''
+    filename = 'imported_vocal.html'
+    if 'file' in request.files and request.files['file'].filename:
+        f = request.files['file']
+        filename = f.filename
+        raw_text = f.read().decode('utf-8', errors='ignore')
+    else:
+        payload = request.get_json(silent=True) or {}
+        raw_text = str(payload.get('content') or payload.get('html') or '')
+        filename = str(payload.get('filename') or filename)
+    if not raw_text.strip():
+        return jsonify({'error': '未收到有效的声乐谱文件内容'}), 400
+    try:
+        if filename.lower().endswith('.json') or raw_text.lstrip().startswith('{'):
+            sh = vl.parse_vocal_json_text(raw_text, filename=filename)
+        else:
+            sh = vl.parse_vocal_html_text(raw_text, filename=filename)
+        sh['audio_song_id'] = vl._match_audio_song_id(sh, PRESET_SONGS)
+        VOCAL_CUSTOM_DIR.mkdir(parents=True, exist_ok=True)
+        out_p = VOCAL_CUSTOM_DIR / f'{sh["id"]}.vocalscore.json'
+        out_p.write_text(json.dumps(sh, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+        with _VOCAL_LOCK:
+            VOCAL_STORE[sh['id']] = sh
+        return jsonify({'ok': True, 'sheet': sh})
+    except Exception as exc:
+        return jsonify({'error': f'声乐谱解析失败: {exc}'}), 400
 
 
 @app.route('/api/score/<song_id>')
@@ -1358,10 +1455,306 @@ MOBILE_APP_HTML_TEMPLATE = """<!DOCTYPE html>
     .export-grid { grid-template-columns: 1fr; }
     .row.wrap-m { flex-direction: column; }
   }
+  /* ---------- Studio Mode Switcher & Vocal Practice Studio (🎤 声乐练唱) ---------- */
+  .studio-switch {
+    display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+    background: var(--surface); border: 1px solid var(--line-2); border-radius: 11px; flex-shrink: 0;
+  }
+  .studio-tab {
+    height: 31px; padding: 0 11px; border-radius: 8px; font-size: 12.5px; font-weight: 700;
+    color: var(--muted); display: inline-flex; align-items: center; gap: 5px;
+    transition: .16s; white-space: nowrap;
+  }
+  .studio-tab:hover { color: var(--text); }
+  .studio-tab.on {
+    background: linear-gradient(145deg, #f5d08e, #d99a3c); color: var(--gold-ink);
+    box-shadow: 0 2px 10px rgba(232,179,90,.28);
+  }
+  .studio-tab.vocal.on {
+    background: linear-gradient(145deg, #f5b999, #cf6239); color: #fffaf5;
+    box-shadow: 0 2px 10px rgba(207,98,57,.32);
+  }
+  .vocal-only { display: none !important; }
+  body.mode-vocal .piano-only { display: none !important; }
+  body.mode-vocal .vocal-only { display: inline-flex !important; }
+  body.mode-vocal #vocalSongPicker { display: block !important; }
+  body.mode-vocal #settingsSheet,
+  body.mode-vocal #mainViewport,
+  body.mode-vocal footer.dock { display: none !important; }
+  body.mode-vocal #vocalStudioView { display: flex !important; }
+
+  .vocal-studio {
+    flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+    background: linear-gradient(180deg, #131722, #0e1118);
+  }
+  .vocal-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+    padding: 8px 14px; background: rgba(17,21,31,.82); border-bottom: 1px solid var(--line);
+    overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
+  }
+  .vocal-bar::-webkit-scrollbar { display: none; }
+  .vctrl {
+    height: 34px; padding: 0 11px; border-radius: 10px;
+    background: var(--surface); border: 1px solid var(--line-2);
+    font-size: 12.5px; font-weight: 700; color: var(--text-2);
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0;
+    transition: .15s;
+  }
+  .vctrl:hover { border-color: rgba(232,179,90,.55); color: var(--text); }
+  .vctrl.on { background: rgba(207,98,57,.22); border-color: rgba(235,126,84,.65); color: #ffd4c2; }
+  .vctrl.tuner-on { background: rgba(79,209,197,.18); border-color: rgba(79,209,197,.62); color: #a7f3ec; }
+  .vctrl.danger { color: #fca5a5; border-color: rgba(248,113,113,.35); }
+  .vselect {
+    height: 34px; padding: 0 24px 0 10px; border-radius: 10px;
+    background-color: var(--surface); border: 1px solid var(--line-2);
+    font-size: 12.5px; font-weight: 700; color: var(--text-2); outline: none; flex-shrink: 0;
+    appearance: none; -webkit-appearance: none; cursor: pointer;
+    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 13px) 52%, calc(100% - 8px) 52%;
+    background-size: 5px 5px; background-repeat: no-repeat;
+  }
+  .vselect option { background: #161b27; color: var(--text); }
+  .vocal-status-pill {
+    margin-left: auto; flex-shrink: 0; max-width: 340px;
+    padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    color: var(--gold-2); background: rgba(232,179,90,.10); border: 1px solid rgba(232,179,90,.28);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  /* Real-time Vocal Pitch Monitor / Tuner Drawer */
+  .vocal-tuner {
+    display: none; padding: 10px 16px; gap: 14px; align-items: center; flex-wrap: wrap;
+    background: linear-gradient(135deg, rgba(20,28,42,.96), rgba(13,18,28,.98));
+    border-bottom: 1px solid rgba(79,209,197,.28); flex-shrink: 0;
+  }
+  .vocal-tuner.open { display: flex; }
+  .vt-readout {
+    display: flex; align-items: center; gap: 12px; min-width: 220px; flex-shrink: 0;
+  }
+  .vt-deg {
+    min-width: 66px; height: 56px; border-radius: 14px; padding: 4px 10px;
+    background: rgba(255,255,255,.04); border: 1px solid var(--line-2);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+  }
+  .vt-deg b { font-size: 22px; line-height: 1.05; color: var(--rh); font-variant-numeric: tabular-nums; }
+  .vt-deg span { font-size: 11px; color: var(--text-2); font-weight: 700; margin-top: 2px; }
+  .vt-meta b { display: block; font-size: 14px; color: var(--text); }
+  .vt-meta small { display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .vt-meter-wrap { flex: 1; min-width: 210px; max-width: 340px; }
+  .vt-meter-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 5px; }
+  .vt-meter-track {
+    position: relative; height: 12px; border-radius: 999px;
+    background: linear-gradient(90deg, rgba(207,98,57,.38), rgba(232,179,90,.28) 32%, rgba(79,209,197,.42) 50%, rgba(232,179,90,.28) 68%, rgba(207,98,57,.38));
+    border: 1px solid var(--line-2); overflow: hidden;
+  }
+  .vt-meter-center { position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; background: rgba(255,255,255,.55); transform: translateX(-50%); }
+  .vt-meter-needle {
+    position: absolute; left: 50%; top: -1px; bottom: -1px; width: 10px; border-radius: 999px;
+    background: #fff; box-shadow: 0 0 10px rgba(79,209,197,.8); transform: translateX(-50%);
+    transition: left .06s linear;
+  }
+  .vt-canvas-wrap {
+    flex: 1.3; min-width: 220px; height: 58px; border-radius: 10px;
+    background: rgba(5,8,14,.72); border: 1px solid var(--line-2); overflow: hidden; position: relative;
+  }
+  #vocalPitchCanvas { width: 100%; height: 100%; display: block; }
+  .vt-target-tag {
+    position: absolute; right: 7px; top: 4px; font-size: 10.5px; font-weight: 700;
+    color: var(--gold-2); background: rgba(13,16,23,.75); padding: 1px 7px; border-radius: 999px;
+    border: 1px solid rgba(232,179,90,.35); pointer-events: none;
+  }
+
+  /* Scrollable Warm Paper Vocal Sheet */
+  .vocal-scroll { flex: 1; overflow-y: auto; padding: 16px 14px 44px; min-height: 0; }
+  .vocal-paper {
+    max-width: 1040px; margin: 0 auto; background: #fbf8f1; color: #201c18;
+    border-radius: 14px; padding: 20px 22px 26px;
+    box-shadow: 0 18px 50px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,255,255,.8);
+  }
+  .vocal-hero {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    padding-bottom: 14px; border-bottom: 1.5px solid #e6ddd0;
+  }
+  .vocal-tag-line { font-size: 12px; font-weight: 700; color: #8c6e4b; letter-spacing: .8px; margin-bottom: 4px; }
+  .vocal-hero h1 { font-family: var(--serif); font-size: 27px; font-weight: 800; color: #1b1713; letter-spacing: .5px; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .vocal-key-badge {
+    font-family: var(--font); font-size: 13.5px; font-weight: 800; font-style: normal;
+    color: #9b3d1e; background: #f8e6dc; border: 1px solid #ecc6b3;
+    padding: 3px 10px; border-radius: 999px;
+  }
+  .vocal-note-text { font-size: 13.5px; color: #5b5248; line-height: 1.6; margin-top: 7px; max-width: 680px; }
+  .vocal-hero-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+  .vocal-audio-chip {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700;
+    padding: 5px 11px; border-radius: 999px; background: #efe9dd; color: #5c5145; border: 1px solid #dfd5c5;
+  }
+  .vocal-audio-chip.ready { background: #e3f5f1; color: #116258; border-color: #b7e3da; }
+  .vocal-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: #7a7064; margin-top: 6px; }
+  .vocal-legend span b { color: #b94a24; }
+
+  .vocal-sec-nav {
+    display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none;
+    padding: 10px 0 8px; margin-top: 4px; position: sticky; top: -16px; z-index: 12;
+    background: linear-gradient(180deg, #fbf8f1 82%, rgba(251,248,241,0));
+  }
+  .vocal-sec-nav::-webkit-scrollbar { display: none; }
+  .vsec-pill {
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    color: #6b5e50; background: #f2ece0; border: 1px solid #e1d7c6;
+    white-space: nowrap; flex-shrink: 0; transition: .15s;
+  }
+  .vsec-pill:hover { background: #eadfce; color: #1b1713; border-color: #c9b598; }
+  .vsec-pill.review-pill { background: #fae8df; color: #9f3e1e; border-color: #e9c2ae; }
+
+  .vocal-section { margin-top: 16px; }
+  .vocal-sec-head {
+    display: flex; align-items: center; gap: 10px; margin: 0 0 8px;
+    font-size: 13.5px; font-weight: 800; color: #7a5228; letter-spacing: .5px;
+  }
+  .vocal-sec-head::after { content: ""; flex: 1; height: 1px; background: #e6ddd0; }
+  .vocal-sec-head .vsec-key {
+    font-size: 11px; font-weight: 700; color: #a13f1f; background: #f9e6dc;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid #ecc6b3;
+  }
+
+  .vrow {
+    display: grid; grid-template-columns: 74px minmax(0, 1fr) auto; gap: 10px; align-items: center;
+    padding: 10px 12px; margin-bottom: 8px; border-radius: 12px;
+    background: #fffdf8; border: 1px solid #e9e0d2;
+    transition: border-color .16s, box-shadow .16s, background .16s;
+  }
+  .vrow.vplaying {
+    background: #fff9ef; border-color: #d97748;
+    box-shadow: 0 4px 18px rgba(217,119,72,.16);
+  }
+  .vwhen { display: flex; flex-direction: column; gap: 2px; color: #877b6d; font-variant-numeric: tabular-nums; }
+  .vwhen strong { font-size: 14px; color: #3a3128; font-weight: 800; }
+  .vwhen time { font-size: 11px; color: #8c8072; }
+  .vrow-tag {
+    display: inline-block; width: fit-content; margin-top: 2px;
+    font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+    background: #f1e9dc; color: #7b6245;
+  }
+  .vrow-tag.breath { background: #e1f4f0; color: #0f685d; }
+  .vrow-tag.mod { background: #fbe4d8; color: #a33e1c; }
+
+  .vstrip {
+    display: flex; flex-wrap: wrap; gap: 4px 3px; align-items: stretch;
+  }
+  .vcell {
+    min-width: 40px; padding: 5px 5px 6px; border-radius: 9px;
+    border: 1px solid transparent; background: transparent;
+    display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 1px;
+    color: #201c18; transition: background .12s, border-color .12s, transform .1s;
+    position: relative;
+  }
+  .vcell.has-jy { min-width: 50px; }
+  .vcell:hover { background: #f6efe2; border-color: #e4d6c0; }
+  .vcell:active { transform: scale(.95); }
+  .vcell.vactive {
+    background: #f9e3d5 !important; border-color: #d46238 !important;
+    box-shadow: 0 2px 10px rgba(212,98,56,.22);
+  }
+  .vcell.vchanged .vhan { color: #b8421b; }
+  .vcell.vchanged .vnums { color: #b8421b; }
+  .vcell.vapprox::after {
+    content: "~"; position: absolute; right: 3px; top: 1px;
+    font-size: 10px; font-weight: 700; color: #b79c7e;
+  }
+  .vnums {
+    display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+    min-height: 28px; font-size: 15.5px; font-weight: 800; color: #2b241d;
+    font-variant-numeric: tabular-nums; line-height: 1;
+  }
+  .vnum { position: relative; display: inline-flex; align-items: center; justify-content: center; padding: 6px 1px; }
+  .vnum.up::before {
+    content: attr(data-dots); position: absolute; top: -3px; left: 50%; transform: translateX(-50%);
+    font-size: 9px; line-height: 1; letter-spacing: -1px; color: currentColor;
+  }
+  .vnum.dn::after {
+    content: attr(data-dots); position: absolute; bottom: -3px; left: 50%; transform: translateX(-50%);
+    font-size: 9px; line-height: 1; letter-spacing: -1px; color: currentColor;
+  }
+  .vsol { font-size: 10.5px; font-weight: 600; color: #8c7b67; line-height: 1.15; letter-spacing: .1px; }
+  .vhan { font-family: var(--serif); font-size: 19px; font-weight: 700; color: #1a1612; line-height: 1.25; margin-top: 1px; }
+  .vjy { font-size: 10.5px; font-weight: 600; color: #2d6f67; line-height: 1.2; margin-top: 1px; font-family: ui-monospace, SFMono-Regular, monospace; }
+  .vold {
+    font-size: 11px; color: #b5a694; min-height: 18px; display: inline-flex; align-items: center; gap: 2px;
+    margin-top: 1px; border-top: 1px dashed #ebe2d3; padding-top: 2px; width: 100%; justify-content: center;
+  }
+  .vcell.vchanged .vold { color: #c4542b; font-weight: 700; }
+  .vold .vnum { padding: 4px 1px; font-size: 11.5px; }
+  .vold .vnum.up::before { top: -3px; font-size: 7px; }
+  .vold .vnum.dn::after { bottom: -3px; font-size: 7px; }
+
+  .vactions { display: flex; flex-direction: column; gap: 5px; flex-shrink: 0; }
+  .vbtn {
+    height: 29px; min-width: 62px; padding: 0 10px; border-radius: 8px;
+    font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    background: #f3ece0; color: #473d33; border: 1px solid #dfd3c0; transition: .14s; white-space: nowrap;
+  }
+  .vbtn:hover { background: #eadfce; border-color: #cbb89b; color: #1a1612; }
+  .vbtn.primary { background: #fbe8dd; color: #9c3b1b; border-color: #e8beaa; }
+  .vbtn.primary:hover { background: #f7d9c8; }
+  .vbtn.class-btn { background: #e3f4f0; color: #0e655b; border-color: #b4dfd6; }
+  .vbtn.class-btn:hover { background: #d0ede6; }
+  .vbtn.active { background: #c8542a !important; color: #fff !important; border-color: #c8542a !important; }
+
+  .vcue-bar {
+    grid-column: 1 / -1; margin-top: 2px; padding: 6px 10px; border-radius: 8px;
+    background: #f7f1e5; border-left: 3px solid #d49043;
+    font-size: 12px; color: #5b4d3f; line-height: 1.5;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .vcue-breath {
+    font-size: 11px; font-weight: 700; color: #0e685e; background: #e1f4f0;
+    padding: 1px 8px; border-radius: 999px; white-space: nowrap;
+  }
+
+  /* Teacher Classroom Reviews Drawer */
+  .vocal-reviews { margin-top: 24px; padding-top: 16px; border-top: 1.5px solid #e6ddd0; }
+  .vrev-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; margin-top: 10px; }
+  .vrev-card {
+    padding: 13px 14px; border-radius: 12px; background: #fffdf8; border: 1px solid #e6dbc8;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+  }
+  .vrev-card h3 { font-size: 14.5px; color: #241d16; font-weight: 800; }
+  .vrev-card p { font-size: 12.5px; color: #63584c; line-height: 1.6; margin-top: 4px; }
+  .vrev-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .vrev-time { font-size: 11.5px; color: #8c7f70; font-variant-numeric: tabular-nums; }
+
+  @media (max-width: 720px) {
+    .vocal-paper { padding: 14px 12px 20px; border-radius: 10px; }
+    .vocal-hero h1 { font-size: 22px; }
+    .vocal-hero-meta { align-items: flex-start; }
+    .vrow { grid-template-columns: 1fr; gap: 8px; padding: 10px; }
+    .vwhen { flex-direction: row; align-items: center; gap: 8px; }
+    .vactions { flex-direction: row; flex-wrap: wrap; }
+    .vbtn { flex: 1; min-width: 70px; height: 32px; }
+    .vcell { min-width: 38px; padding: 4px 3px 5px; }
+    .vcell.has-jy { min-width: 46px; }
+    .vhan { font-size: 18px; }
+  }
+  @media (max-width: 619px) {
+    .studio-tab { padding: 0 8px; font-size: 12px; height: 29px; }
+    .studio-tab .st-txt { display: none; }
+    .vocal-scroll { padding: 10px 8px 26px; }
+    .vocal-bar { padding: 7px 10px; gap: 6px; }
+    .vocal-status-pill { display: none; }
+    .vt-canvas-wrap { min-width: 100%; height: 50px; }
+    .vstrip { gap: 3px 2px; }
+    .vcell { min-width: 34px; padding: 4px 2px 5px; }
+    .vcell.has-jy { min-width: 44px; }
+    .vhan { font-size: 17px; }
+    .vnums { font-size: 14.5px; min-height: 25px; }
+  }
+
   @media print {
-    .appbar, .toolbar, .split-divider, .waterfall-pane, .dock, .modal-backdrop, .sheet-backdrop { display: none !important; }
-    body, .viewport, .sheet-pane { height: auto !important; flex: none !important; overflow: visible !important; background: #fff !important; }
-    #svgScoreContainer { box-shadow: none; border-radius: 0; max-width: none; }
+    .appbar, .toolbar, .split-divider, .waterfall-pane, .dock, .modal-backdrop, .sheet-backdrop,
+    .vocal-bar, .vocal-tuner, .vocal-sec-nav, .vactions, .vocal-audio-chip { display: none !important; }
+    body, .viewport, .sheet-pane, .vocal-studio, .vocal-scroll { height: auto !important; flex: none !important; overflow: visible !important; background: #fff !important; }
+    #svgScoreContainer, .vocal-paper { box-shadow: none; border-radius: 0; max-width: none; padding: 0 !important; }
+    .vrow { break-inside: avoid; page-break-inside: avoid; border-color: #ddd; }
   }
 </style>
 </head>
@@ -1370,17 +1763,23 @@ MOBILE_APP_HTML_TEMPLATE = """<!DOCTYPE html>
 <header class="appbar">
   <div class="brand">
     <div class="logo">琴</div>
-    <div class="brand-text"><b>琴谱工坊</b><small>PianoScore Studio</small></div>
+    <div class="brand-text"><b>琴谱工坊</b><small>Piano &amp; Vocal Studio</small></div>
   </div>
-  <div class="song-picker"><select id="songSelect" onchange="loadSelectedSong()"></select></div>
-  <span class="posture-pill" id="foldPostureBadge" title="折叠屏形态自适应">📖 大屏自适应</span>
+  <div class="studio-switch" role="tablist" aria-label="练习模式切换">
+    <button class="studio-tab on" id="tabStudioPiano" onclick="switchStudioMode('piano')" title="钢琴双轨谱与瀑布流跟弹">🎹<span class="st-txt"> 钢琴</span></button>
+    <button class="studio-tab vocal" id="tabStudioVocal" onclick="switchStudioMode('vocal')" title="声乐简谱 · 唱名 · 粤拼 · 实时音准仪">🎤<span class="st-txt"> 声乐</span></button>
+  </div>
+  <div class="song-picker piano-only" id="pianoSongPicker"><select id="songSelect" onchange="loadSelectedSong()"></select></div>
+  <div class="song-picker vocal-only" id="vocalSongPicker" style="display:none;"><select id="vocalSongSelect" onchange="loadSelectedVocalSong()"></select></div>
+  <span class="posture-pill piano-only" id="foldPostureBadge" title="折叠屏形态自适应">📖 大屏自适应</span>
   <div class="appbar-actions">
-    <button class="icon-btn" onclick="openScoreHubModal()" title="在线现成琴谱库（POP909华语精编 · 古典双轨 · ABC民谣）"><span class="ico">🎼</span><span class="lbl">在线搜谱</span></button>
-    <button class="icon-btn" onclick="openOnlineModal()" title="在线选歌下载 · 同步歌词下载"><span class="ico">🌐</span><span class="lbl">选歌 · 歌词</span></button>
+    <button class="icon-btn piano-only" onclick="openScoreHubModal()" title="在线现成琴谱库（POP909华语精编 · 古典双轨 · ABC民谣）"><span class="ico">🎼</span><span class="lbl">在线搜谱</span></button>
+    <button class="icon-btn piano-only" onclick="openOnlineModal()" title="在线选歌下载 · 同步歌词下载"><span class="ico">🌐</span><span class="lbl">选歌 · 歌词</span></button>
+    <button class="icon-btn vocal-only" onclick="document.getElementById('vocalHtmlImportInput').click()" title="导入声乐谱 (.html / .vocalscore.json)"><span class="ico">📄</span><span class="lbl">导入声乐谱</span></button>
     <button class="icon-btn" onclick="openImportModal()" title="曲库 · 局域网同步 · 导入"><span class="ico">📚</span><span class="lbl">曲库 · 同步</span></button>
-    <button class="icon-btn" onclick="openModal('uploadModal')" title="音频转谱"><span class="ico">🎙️</span><span class="lbl">音频转谱</span></button>
+    <button class="icon-btn piano-only" onclick="openModal('uploadModal')" title="音频转谱"><span class="ico">🎙️</span><span class="lbl">音频转谱</span></button>
     <button class="icon-btn primary" onclick="openExportModal()" title="安装 APP · 导出"><span class="ico">⤓</span><span class="lbl">APP · 导出</span></button>
-    <button class="icon-btn only-mobile" onclick="openSettings()" title="谱面设置"><span class="ico">⚙️</span></button>
+    <button class="icon-btn only-mobile piano-only" onclick="openSettings()" title="谱面设置"><span class="ico">⚙️</span></button>
   </div>
 </header>
 
@@ -1481,6 +1880,72 @@ MOBILE_APP_HTML_TEMPLATE = """<!DOCTYPE html>
     </select>
   </div>
 </footer>
+
+<!-- Dedicated Vocal Training Studio (🎤 声乐练唱) -->
+<main id="vocalStudioView" class="vocal-studio" style="display:none;">
+  <audio id="vocalOrigAudio" preload="none" style="display:none;"></audio>
+  <audio id="vocalClipAudio" preload="none" style="display:none;"></audio>
+  <input type="file" id="vocalFlacPickInput" accept="audio/*,.flac,.mp3,.wav,.m4a,.ogg" style="display:none;" onchange="onVocalOrigFilePicked(this)">
+  <input type="file" id="vocalHtmlImportInput" accept=".html,.htm,.json,.vocalscore.json" style="display:none;" onchange="onVocalHtmlFileImported(this)">
+
+  <div class="vocal-bar">
+    <select id="vocalSpeedSelect" class="vselect" onchange="onVocalSpeedOrOctaveChange()" title="练唱速度">
+      <option value="0.65">0.65× 慢练</option>
+      <option value="0.75">0.75× 跟唱</option>
+      <option value="0.85">0.85× 稍慢</option>
+      <option value="1" selected>1.0× 原速</option>
+    </select>
+    <select id="vocalOctaveSelect" class="vselect" onchange="onVocalSpeedOrOctaveChange()" title="听谱基准音区">
+      <option value="0" selected>原音区 (人声)</option>
+      <option value="12">高八度 (钢琴对照)</option>
+    </select>
+    <button class="vctrl" id="vocalLoopBtn" onclick="toggleVocalLoop()" title="单句循环跟唱">↻ 循环关</button>
+    <button class="vctrl danger" onclick="stopVocalPlayback()" title="停止当前播放">■ 停止</button>
+    <button class="vctrl" id="vocalTunerToggleBtn" onclick="toggleVocalTuner()" title="开启麦克风实时音高与音准监测">🎙️ 音准仪</button>
+    <button class="vctrl" id="vocalPickAudioBtn" onclick="document.getElementById('vocalFlacPickInput').click()" title="载入本地原唱音频 (FLAC/MP3)">🔊 选原曲</button>
+    <button class="vctrl" id="vocalJumpPianoBtn" onclick="jumpFromVocalToPiano()" style="display:none;" title="切回同一首歌的钢琴伴奏谱">🎹 弹这首</button>
+    <button class="vctrl" onclick="printVocalSheet()" title="打印或导出声乐简谱 PDF">🖨️ 打印PDF</button>
+    <span class="vocal-status-pill" id="vocalStatusPill">点击任意汉字听单音，或点句尾「听谱 / 原唱」开始练唱</span>
+  </div>
+
+  <!-- Collapsible Live Microphone Pitch Monitor -->
+  <section id="vocalTunerPanel" class="vocal-tuner" aria-label="实时麦克风音准仪">
+    <div class="vt-readout">
+      <div class="vt-deg">
+        <b id="vtJianpuText">--</b>
+        <span id="vtSolfegeText">待发声</span>
+      </div>
+      <div class="vt-meta">
+        <b id="vtNoteNameText">麦克风待命</b>
+        <small id="vtFreqText">按首调对照当前歌曲 · 支持 USB 麦/耳返</small>
+      </div>
+    </div>
+    <div class="vt-meter-wrap">
+      <div class="vt-meter-head">
+        <span>偏低 -50¢</span>
+        <strong id="vtVerdictText" style="color:var(--rh);">等待发声…</strong>
+        <span>+50¢ 偏高</span>
+      </div>
+      <div class="vt-meter-track">
+        <div class="vt-meter-center"></div>
+        <div class="vt-meter-needle" id="vtNeedle" style="left:50%;"></div>
+      </div>
+    </div>
+    <div class="vt-canvas-wrap">
+      <canvas id="vocalPitchCanvas"></canvas>
+      <span class="vt-target-tag" id="vtTargetTag">点谱中任意字可锁定目标音</span>
+    </div>
+  </section>
+
+  <div class="vocal-scroll" id="vocalSheetScroll">
+    <div class="vocal-paper" id="vocalPaperRoot">
+      <div class="vocal-hero" id="vocalHeroCard"></div>
+      <div class="vocal-sec-nav" id="vocalSecNav"></div>
+      <div id="vocalRowsRoot"></div>
+      <div id="vocalReviewsRoot" class="vocal-reviews" style="display:none;"></div>
+    </div>
+  </div>
+</main>
 
 <!-- Online Ready-Made Piano Score Hub (POP909 + Classical Dual-Track + ABC Folk) -->
 <div class="modal-backdrop" id="scoreHubModal" onclick="if(event.target===this)closeModal('scoreHubModal')">
@@ -1741,10 +2206,13 @@ MOBILE_APP_HTML_TEMPLATE = """<!DOCTYPE html>
 
 <script>
 const EMBEDDED_LIBRARY = __EMBEDDED_LIBRARY_JSON__;
+const EMBEDDED_VOCAL_LIBRARY = __EMBEDDED_VOCAL_LIBRARY_JSON__;
 const SCORE_CATALOG_RAW = __SCORE_CATALOG_JSON__;
 const USER_LIB_STORAGE_KEY = 'pianoscore_user_custom_library_v2';
+const USER_VOCAL_STORAGE_KEY = 'pianoscore_user_vocal_library_v1';
 const KNOWN_LAN_HOSTS_KEY = 'pianoscore_known_lan_hosts_v1';
 
+let activeStudioMode = 'piano'; // 'piano' | 'vocal'
 let localStore = Object.assign({}, EMBEDDED_LIBRARY);
 let userCustomStore = {}; // Songs imported by user (.musicxml / .mid / .pianoscore.json / .mp3)
 let origAudioBlobUrls = {}; // Blob URLs for user-picked local audio files so they can play alongside piano!
@@ -1865,7 +2333,18 @@ window.AndroidShell = {
       fn({ ok: Boolean(ok), errMsg: errMsg || '' });
     }
   },
-  pause: function() { if (isPlaying) togglePlay(); },
+  onLanVocalReady: function(ok, errMsg) {
+    if (typeof window._pendingNativeVocalSyncResolver === 'function') {
+      const fn = window._pendingNativeVocalSyncResolver;
+      window._pendingNativeVocalSyncResolver = null;
+      fn({ ok: Boolean(ok), errMsg: errMsg || '' });
+    }
+  },
+  pause: function() {
+    if (isPlaying) togglePlay();
+    if (typeof stopVocalPlayback === 'function') stopVocalPlayback();
+    if (typeof stopVocalTuner === 'function') stopVocalTuner();
+  },
   resume: function() {},
   onBack: function() {
     const sheet = document.getElementById('settingsSheet');
@@ -1876,6 +2355,11 @@ window.AndroidShell = {
     const openModals = document.querySelectorAll('.modal-backdrop.open');
     if (openModals.length > 0) {
       openModals.forEach(m => m.classList.remove('open'));
+      return true;
+    }
+    const tp = document.getElementById('vocalTunerPanel');
+    if (activeStudioMode === 'vocal' && tp && tp.classList.contains('open')) {
+      if (typeof toggleVocalTuner === 'function') toggleVocalTuner(false);
       return true;
     }
     return false;
@@ -1935,6 +2419,7 @@ async function initApp() {
   evaluateFoldablePosture();
   refreshSongSelector(currentSongId);
   await fetchScore();
+  await initVocalStudio();
 
   const wfCanvas = document.getElementById('wfCanvas');
   wfCanvas.addEventListener('pointerdown', onCanvasTapPiano);
@@ -4737,11 +5222,45 @@ async function syncFromHostUrl(rawHost, btnEl) {
     savePersistedUserLibrary();
     refreshSongSelector();
     await fetchScore();
+
+    // Also sync Vocal Practice Sheets (声乐练唱谱) from the same PC host!
+    let vocalCount = 0;
+    try {
+      let vocalMap = null;
+      if (window.PianoScoreNative && typeof window.PianoScoreNative.syncLanVocalLibrary === 'function') {
+        const vRes = await new Promise((resolve) => {
+          window._pendingNativeVocalSyncResolver = resolve;
+          window.PianoScoreNative.syncLanVocalLibrary(host);
+        });
+        if (vRes.ok) {
+          const rawV = window.PianoScoreNative.consumeSyncedVocalLibrary();
+          if (rawV) vocalMap = JSON.parse(rawV);
+        }
+      } else {
+        const vr = await fetch(`${host}/api/vocal_all`, { mode: 'cors', cache: 'no-store' });
+        if (vr.ok) vocalMap = await vr.json();
+      }
+      if (vocalMap && typeof vocalMap === 'object') {
+        Object.keys(vocalMap).forEach(vid => {
+          const sh = vocalMap[vid];
+          if (!sh || !Array.isArray(sh.rows)) return;
+          vocalStore[vid] = sh;
+          if (!EMBEDDED_VOCAL_LIBRARY[vid]) userVocalStore[vid] = sh;
+          vocalCount++;
+        });
+        lastSyncedLanVocalHost = host;
+        savePersistedVocalLibrary();
+        refreshVocalSongSelector();
+        if (activeStudioMode === 'vocal') renderCurrentVocalSheet();
+      }
+    } catch (_) {}
+
+    const syncSummary = vocalCount > 0 ? `${count}首钢琴谱 + ${vocalCount}首声乐谱` : `${count}首`;
     if (btnEl) {
-      btnEl.textContent = `✓ 已同步 (${count}首)`;
-      setTimeout(() => { btnEl.disabled = false; btnEl.textContent = origText || '一键同步'; }, 2400);
+      btnEl.textContent = `✓ 已同步 (${syncSummary})`;
+      setTimeout(() => { btnEl.disabled = false; btnEl.textContent = origText || '一键同步'; }, 2600);
     } else {
-      alert(`✓ 成功从电脑同步 ${count} 首曲谱并永久保存到本机曲库！`);
+      alert(`✓ 成功从电脑同步 ${syncSummary} 并永久保存到本机曲库！`);
     }
   } catch (err) {
     if (btnEl) { btnEl.disabled = false; btnEl.textContent = origText || '一键同步'; }
@@ -6279,6 +6798,1148 @@ async function autoMatchLrcForUploadInput(promptIfNoFile) {
   }
 }
 
+// =========================================================================
+// Vocal Practice Studio Engine (🎤 声乐练唱 · 简谱唱名 · 粤拼 · 课堂复盘 · 音准仪)
+// =========================================================================
+const VOCAL_NUM_TABLE = ['1', '♯1', '2', '♭3', '3', '4', '♯4', '5', '♭6', '6', '♭7', '7'];
+const VOCAL_SOL_TABLE = ['do', '♯do', 're', '♭mi', 'mi', 'fa', '♯fa', 'sol', '♭la', 'la', '♭si', 'si'];
+const VOCAL_PC_NAMES  = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'G♭', 'G', 'A♭', 'A', 'B♭', 'B'];
+
+let vocalStore = Object.assign({}, EMBEDDED_VOCAL_LIBRARY);
+let userVocalStore = {};
+let vocalCatalogMeta = [];
+let currentVocalId = Object.keys(EMBEDDED_VOCAL_LIBRARY)[0] || '';
+let vocalOrigBlobUrls = {};
+let lastSyncedLanVocalHost = '';
+
+let vocalPlayFlag = 0;
+let vocalTimer = null;
+let vocalLoopOn = false;
+let vocalActiveOscs = [];
+let vocalActiveRowIdx = -1;
+let vocalActiveMode = '';
+let vocalActiveBtnEl = null;
+let vocalRecentCharIdx = -1;
+let vocalAudioCtx = null;
+
+// Real-time Microphone Pitch Monitor state
+let vocalTunerRunning = false;
+let vocalTunerStream = null;
+let vocalTunerCtx = null;
+let vocalTunerAnalyser = null;
+let vocalTunerRaf = 0;
+let vocalTunerHistory = []; // [{ midi, cents, ts }]
+let vocalTunerTargetMidi = null;
+let vocalTunerBaseMidi = 60;
+
+function _escapeHtmlVocal(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function _normMatchKey(s) {
+  return String(s || '')
+    .replace(/\\[[^\\]]*\\]|\\([^)]*\\)|（[^）]*）/g, '')
+    .replace(/^\\d+[\\s._-]+/, '')
+    .split('·')[0].split(' - ')[0]
+    .replace(/[\\s《》「」『』·\\-—_]+/g, '')
+    .toLowerCase().trim();
+}
+
+function midiToVocalJianpu(midi, base) {
+  const rel = Math.round(midi) - Math.round(base);
+  const oct = Math.floor(rel / 12);
+  const pc = ((rel % 12) + 12) % 12;
+  return {
+    num: VOCAL_NUM_TABLE[pc],
+    sol: VOCAL_SOL_TABLE[pc],
+    oct: oct,
+    cls: oct > 0 ? 'up' : (oct < 0 ? 'dn' : ''),
+    dots: oct !== 0 ? '•'.repeat(Math.min(Math.abs(oct), 3)) : ''
+  };
+}
+
+function midiToAbsNoteName(midi) {
+  const r = Math.round(midi);
+  const pc = ((r % 12) + 12) % 12;
+  const oct = Math.floor(r / 12) - 1;
+  return VOCAL_PC_NAMES[pc] + oct;
+}
+
+function fmtVocalTime(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const rem = s - m * 60;
+  return String(m).padStart(2, '0') + ':' + rem.toFixed(1).padStart(4, '0');
+}
+
+function setVocalStatus(msg) {
+  const el = document.getElementById('vocalStatusPill');
+  if (el) el.textContent = msg;
+}
+
+function loadPersistedVocalLibrary() {
+  try {
+    const rawStr = localStorage.getItem(USER_VOCAL_STORAGE_KEY);
+    if (rawStr) {
+      const parsed = JSON.parse(rawStr);
+      if (parsed && typeof parsed === 'object') {
+        Object.keys(parsed).forEach(id => {
+          if (parsed[id] && Array.isArray(parsed[id].rows)) {
+            userVocalStore[id] = parsed[id];
+            vocalStore[id] = parsed[id];
+          }
+        });
+      }
+    }
+  } catch (_) {}
+  if (window.PianoScoreNative && typeof window.PianoScoreNative.loadVocalLibrary === 'function') {
+    try {
+      const nStr = window.PianoScoreNative.loadVocalLibrary();
+      if (nStr) {
+        const parsed = JSON.parse(nStr);
+        if (parsed && typeof parsed === 'object') {
+          Object.keys(parsed).forEach(id => {
+            if (parsed[id] && Array.isArray(parsed[id].rows)) {
+              userVocalStore[id] = parsed[id];
+              vocalStore[id] = parsed[id];
+            }
+          });
+        }
+      }
+    } catch (_) {}
+  }
+}
+
+function savePersistedVocalLibrary() {
+  const payload = JSON.stringify(userVocalStore);
+  if (window.PianoScoreNative && typeof window.PianoScoreNative.saveVocalLibrary === 'function') {
+    try { window.PianoScoreNative.saveVocalLibrary(payload); } catch (_) {}
+  }
+  try {
+    localStorage.setItem(USER_VOCAL_STORAGE_KEY, payload);
+  } catch (_) {
+    // If embedded clips exceed browser localStorage 5MB quota, store lightweight copy without clips in localStorage
+    try {
+      const lite = {};
+      Object.keys(userVocalStore).forEach(id => {
+        const s = userVocalStore[id];
+        lite[id] = Object.assign({}, s, { clips: [], reviews: (s.reviews || []).map(r => Object.assign({}, r, { audio: '' })) });
+      });
+      localStorage.setItem(USER_VOCAL_STORAGE_KEY, JSON.stringify(lite));
+    } catch (__) {}
+  }
+}
+
+async function initVocalStudio() {
+  loadPersistedVocalLibrary();
+  if (window.location.protocol.startsWith('http') && window.location.hostname !== 'appassets.androidplatform.net') {
+    try {
+      const res = await fetch('/api/vocal_songs');
+      if (res.ok) {
+        const data = await res.json();
+        vocalCatalogMeta = data.sheets || [];
+      }
+    } catch (_) {}
+  }
+  refreshVocalSongSelector();
+  // Preload active vocal sheet metadata smoothly
+  const sel = document.getElementById('vocalSongSelect');
+  if (sel && sel.value) {
+    currentVocalId = sel.value;
+  }
+}
+
+function _getAllVocalEntriesSorted() {
+  const map = new Map();
+  Object.keys(vocalStore).forEach(id => {
+    const s = vocalStore[id];
+    map.set(id, {
+      id: id,
+      order: s.order != null ? s.order : 99,
+      title: s.title || id,
+      artist: s.artist || '',
+      lang: s.lang || '普通话',
+      key_label: s.key_label || '1 = C',
+      audio_song_id: s.audio_song_id || '',
+      is_builtin: Boolean(s.is_builtin),
+      has_jyutping: Boolean(s.has_jyutping),
+      has_class_clips: Boolean(s.has_class_clips || (s.clips && s.clips.length)),
+      reviews_count: (s.reviews || []).length
+    });
+  });
+  (vocalCatalogMeta || []).forEach(m => {
+    if (!map.has(m.id)) map.set(m.id, m);
+  });
+  return Array.from(map.values()).sort((a, b) => (a.order - b.order) || String(a.title).localeCompare(String(b.title)));
+}
+
+function refreshVocalSongSelector(selectId) {
+  const sel = document.getElementById('vocalSongSelect');
+  if (!sel) return;
+  const entries = _getAllVocalEntriesSorted();
+  const prev = selectId || currentVocalId || sel.value;
+  sel.innerHTML = '';
+
+  const mandarinLocal = entries.filter(e => !e.is_builtin && e.lang !== '粤语');
+  const cantoneseLocal = entries.filter(e => !e.is_builtin && e.lang === '粤语');
+  const builtinDemos = entries.filter(e => e.is_builtin);
+
+  const appendGroup = (label, list) => {
+    if (!list.length) return;
+    const og = document.createElement('optgroup');
+    og.label = label;
+    list.forEach(e => {
+      const opt = document.createElement('option');
+      opt.value = e.id;
+      const numStr = e.order < 90 ? String(e.order).padStart(2, '0') + ' ' : '';
+      const badges = [];
+      if (e.has_class_clips || e.reviews_count) badges.push('课堂对照');
+      if (e.has_jyutping) badges.push('粤拼');
+      const badgeStr = badges.length ? ' · ' + badges.join('/') : '';
+      opt.textContent = `${numStr}${e.title}${e.artist ? ' · ' + e.artist : ''} (${e.key_label}${badgeStr})`;
+      og.appendChild(opt);
+    });
+    sel.appendChild(og);
+  };
+
+  appendGroup('🎤 声乐练习 · 普通话', mandarinLocal);
+  appendGroup('🎤 声乐练习 · 粤语 (附粤拼)', cantoneseLocal);
+  appendGroup('🎵 公版声乐示范', builtinDemos);
+
+  const allIds = entries.map(e => e.id);
+  if (prev && allIds.includes(prev)) {
+    currentVocalId = prev;
+    sel.value = prev;
+  } else if (allIds.length > 0) {
+    currentVocalId = allIds[0];
+    sel.value = allIds[0];
+  }
+}
+
+function findMatchingVocalIdForPianoSong(pianoId) {
+  const entries = _getAllVocalEntriesSorted();
+  const pTitle = localStore[pianoId]?.raw?.title || pianoId || '';
+  const pNorm = _normMatchKey(pTitle);
+  const direct = entries.find(e => e.audio_song_id && e.audio_song_id === pianoId);
+  if (direct) return direct.id;
+  if (pNorm) {
+    const byTitle = entries.find(e => {
+      const vNorm = _normMatchKey(e.title);
+      return vNorm && (vNorm === pNorm || vNorm.includes(pNorm) || pNorm.includes(vNorm));
+    });
+    if (byTitle) return byTitle.id;
+  }
+  return currentVocalId || (entries[0] ? entries[0].id : '');
+}
+
+function findMatchingPianoIdForVocalSheet(sheet) {
+  if (!sheet) return '';
+  if (sheet.audio_song_id && localStore[sheet.audio_song_id]) return sheet.audio_song_id;
+  const vNorm = _normMatchKey(sheet.title || '');
+  if (!vNorm) return '';
+  for (const pid of Object.keys(localStore)) {
+    const pNorm = _normMatchKey(localStore[pid]?.raw?.title || pid);
+    if (pNorm && (pNorm === vNorm || pNorm.includes(vNorm) || vNorm.includes(pNorm))) return pid;
+  }
+  return '';
+}
+
+async function switchStudioMode(mode, explicitSongId) {
+  const next = mode === 'vocal' ? 'vocal' : 'piano';
+  if (next === activeStudioMode && !explicitSongId) return;
+
+  if (next === 'vocal') {
+    if (isPlaying) togglePlay();
+    activeStudioMode = 'vocal';
+    document.body.classList.add('mode-vocal');
+    document.getElementById('tabStudioPiano')?.classList.remove('on');
+    document.getElementById('tabStudioVocal')?.classList.add('on');
+    const targetVocalId = explicitSongId || findMatchingVocalIdForPianoSong(currentSongId);
+    refreshVocalSongSelector(targetVocalId);
+    await loadSelectedVocalSong();
+  } else {
+    stopVocalPlayback();
+    if (vocalTunerRunning) stopVocalTuner();
+    activeStudioMode = 'piano';
+    document.body.classList.remove('mode-vocal');
+    document.getElementById('tabStudioPiano')?.classList.add('on');
+    document.getElementById('tabStudioVocal')?.classList.remove('on');
+    if (explicitSongId && localStore[explicitSongId]) {
+      currentSongId = explicitSongId;
+      refreshSongSelector(explicitSongId);
+      await fetchScore();
+    } else {
+      requestAnimationFrame(() => {
+        evaluateFoldablePosture();
+        renderSvgSheet();
+        resizeCanvas();
+        drawWaterfall();
+      });
+    }
+  }
+}
+
+function jumpFromVocalToPiano() {
+  const sheet = vocalStore[currentVocalId];
+  const pid = findMatchingPianoIdForVocalSheet(sheet);
+  if (pid) switchStudioMode('piano', pid);
+}
+
+async function loadSelectedVocalSong() {
+  stopVocalPlayback();
+  const sel = document.getElementById('vocalSongSelect');
+  if (sel && sel.value) currentVocalId = sel.value;
+  if (!currentVocalId) return;
+
+  if (!vocalStore[currentVocalId] && window.location.protocol.startsWith('http') && window.location.hostname !== 'appassets.androidplatform.net') {
+    setVocalStatus('⏳ 正在加载声乐谱…');
+    try {
+      const res = await fetch(`/api/vocal_sheet/${encodeURIComponent(currentVocalId)}`);
+      if (res.ok) {
+        vocalStore[currentVocalId] = await res.json();
+      }
+    } catch (_) {}
+  }
+  renderCurrentVocalSheet();
+}
+
+function _resolveVocalOrigAudioUrl(sheet) {
+  if (!sheet) return { url: '', label: '未关联原唱音频' };
+  if (vocalOrigBlobUrls[sheet.id]) {
+    return { url: vocalOrigBlobUrls[sheet.id].url, label: '本地原曲 · ' + vocalOrigBlobUrls[sheet.id].name };
+  }
+  const sid = sheet.audio_song_id || findMatchingPianoIdForVocalSheet(sheet);
+  if (sid && window.location.protocol.startsWith('http') && window.location.hostname !== 'appassets.androidplatform.net') {
+    return { url: `/api/audio/${encodeURIComponent(sid)}`, label: '已直连电脑无损原唱' };
+  }
+  if (sid) {
+    const lanHost = lastSyncedLanVocalHost || (typeof getKnownLanHosts === 'function' ? (getKnownLanHosts()[0] || '') : '');
+    if (lanHost) {
+      return { url: `${lanHost}/api/audio/${encodeURIComponent(sid)}`, label: '局域网直连原唱' };
+    }
+  }
+  return { url: '', label: sheet.audio_filename ? `离线模式 · 点「选原曲」载入 ${sheet.audio_filename}` : '纯简谱练唱模式（听谱随时可用）' };
+}
+
+function renderCurrentVocalSheet() {
+  const sheet = vocalStore[currentVocalId];
+  const heroEl = document.getElementById('vocalHeroCard');
+  const navEl = document.getElementById('vocalSecNav');
+  const rowsRoot = document.getElementById('vocalRowsRoot');
+  const revRoot = document.getElementById('vocalReviewsRoot');
+  const jumpBtn = document.getElementById('vocalJumpPianoBtn');
+  if (!sheet || !heroEl || !rowsRoot) {
+    if (rowsRoot) rowsRoot.innerHTML = '<div style="padding:32px;text-align:center;color:#7a7064;">暂无声乐谱，请点右上角「📄 导入声乐谱」或通过局域网同步。</div>';
+    return;
+  }
+
+  vocalTunerBaseMidi = (sheet.rows && sheet.rows[0] && sheet.rows[0].base) ? sheet.rows[0].base : 60;
+  const matchedPianoId = findMatchingPianoIdForVocalSheet(sheet);
+  if (jumpBtn) jumpBtn.style.display = matchedPianoId ? 'inline-flex' : 'none';
+
+  const audioInfo = _resolveVocalOrigAudioUrl(sheet);
+  const origAudio = document.getElementById('vocalOrigAudio');
+  if (origAudio) {
+    if (audioInfo.url) {
+      if (origAudio.getAttribute('data-vsrc') !== audioInfo.url) {
+        origAudio.src = audioInfo.url;
+        origAudio.setAttribute('data-vsrc', audioInfo.url);
+      }
+    } else {
+      origAudio.removeAttribute('src');
+      origAudio.setAttribute('data-vsrc', '');
+    }
+  }
+
+  const orderTag = sheet.order < 90 ? String(sheet.order).padStart(2, '0') + '　' : '';
+  const tagLine = `声乐练习　/　${orderTag}${sheet.lang || '普通话'}${sheet.artist ? '　·　' + sheet.artist : ''}`;
+  const legendParts = ['点击单字可听基准音', '<span><b>~</b> 音高待听辨</span>'];
+  if (sheet.has_compare) legendParts.push('<span><b>橙色字</b> 与旧课堂谱差异对照</span>');
+  if (sheet.has_jyutping) legendParts.push('<span>粤拼声调数字≠旋律音高</span>');
+  if (sheet.rows.some(r => r.breath_after)) legendParts.push('<span><b>换气 ∨</b> 句尾唱满再换气</span>');
+
+  heroEl.innerHTML =
+    `<div>` +
+      `<div class="vocal-tag-line">${_escapeHtmlVocal(tagLine)}</div>` +
+      `<h1>${_escapeHtmlVocal(sheet.title)} <em class="vocal-key-badge">${_escapeHtmlVocal(sheet.key_label || '1 = C')}</em></h1>` +
+      (sheet.notes ? `<p class="vocal-note-text">${_escapeHtmlVocal(sheet.notes)}</p>` : '') +
+      `<div class="vocal-legend">${legendParts.join(' · ')}</div>` +
+    `</div>` +
+    `<div class="vocal-hero-meta">` +
+      `<span class="vocal-audio-chip ${audioInfo.url ? 'ready' : ''}">${audioInfo.url ? '🔊 ' : '🎵 '}${_escapeHtmlVocal(audioInfo.label)}</span>` +
+      `<span style="font-size:11.5px;color:#8c7f70;">共 ${sheet.rows.length} 句${sheet.clips && sheet.clips.length ? ` · 含 ${sheet.clips.length} 句课堂原声` : ''}${sheet.reviews && sheet.reviews.length ? ` · ${sheet.reviews.length} 段老师讲解` : ''}</span>` +
+    `</div>`;
+
+  // Group rows by section while preserving exact original row indices
+  const secList = [];
+  let curSec = null;
+  sheet.rows.forEach((r, idx) => {
+    const secName = r.sec || '主歌';
+    if (!curSec || curSec.name !== secName) {
+      curSec = { name: secName, id: 'vsec_' + secList.length, base: r.base, items: [] };
+      secList.push(curSec);
+    }
+    curSec.items.push({ row: r, idx: idx });
+  });
+
+  // Render sticky section quick-jump pills
+  let navHtml = secList.map(s =>
+    `<button class="vsec-pill" onclick="scrollToVocalSection('${s.id}')">${_escapeHtmlVocal(s.name)}</button>`
+  ).join('');
+  if (sheet.reviews && sheet.reviews.length) {
+    navHtml += `<button class="vsec-pill review-pill" onclick="scrollToVocalSection('vocalReviewsRoot')">🎓 回听老师讲解 (${sheet.reviews.length})</button>`;
+  }
+  navEl.innerHTML = navHtml;
+
+  // Render sections & per-line interactive vocal cards
+  const firstBase = sheet.rows[0] ? sheet.rows[0].base : 60;
+  let bodyHtml = '';
+  secList.forEach(sec => {
+    const secMod = sec.base !== firstBase;
+    const secKeyTag = secMod ? `<span class="vsec-key">转调 1 = ${VOCAL_PC_NAMES[((sec.base % 12) + 12) % 12]}</span>` : '';
+    bodyHtml += `<section class="vocal-section" id="${sec.id}"><div class="vocal-sec-head">${_escapeHtmlVocal(sec.name)}${secKeyTag}</div>`;
+
+    sec.items.forEach(({ row, idx }) => {
+      const chars = Array.from(row.l || '');
+      const nChars = chars.length;
+      const noteGroups = Array.from({ length: nChars }, () => []);
+      (row.nt || []).forEach((pair, k) => {
+        const ci = (row.idx && row.idx[k] != null) ? Math.max(0, Math.min(nChars - 1, row.idx[k])) : Math.min(nChars - 1, k);
+        noteGroups[ci].push({ midi: pair[0], approx: pair[1] ? 1 : 0 });
+      });
+
+      const hasOld = Array.isArray(row.old) && row.old.length > 0;
+      const oldGroups = hasOld ? Array.from({ length: nChars }, () => []) : null;
+      if (hasOld) {
+        row.old.forEach((mVal, k) => {
+          const ci = (row.idx && k < row.idx.length) ? Math.max(0, Math.min(nChars - 1, row.idx[k])) : (nChars - 1);
+          oldGroups[ci].push(mVal);
+        });
+      }
+      const diffSet = new Set(Array.isArray(row.diff) ? row.diff : []);
+      const hasJy = Array.isArray(row.jy) && row.jy.length > 0;
+      const hasClip = (row.j != null && row.j >= 0 && sheet.clips && sheet.clips[row.j]);
+      const isModRow = row.base !== firstBase;
+
+      let cellsHtml = '';
+      for (let ci = 0; ci < nChars; ci++) {
+        const ch = chars[ci];
+        const grp = noteGroups[ci];
+        const isApprox = grp.some(g => g.approx);
+        const isChanged = diffSet.has(ci);
+        const numSpans = grp.map(g => {
+          const jp = midiToVocalJianpu(g.midi, row.base);
+          return `<span class="vnum ${jp.cls}" data-dots="${jp.dots}">${jp.num}</span>`;
+        }).join(' ');
+        const solText = grp.map(g => midiToVocalJianpu(g.midi, row.base).sol).join('·');
+        let extraHtml = '';
+        if (hasJy) {
+          extraHtml += `<span class="vjy">${_escapeHtmlVocal(row.jy[ci] || '')}</span>`;
+        }
+        if (hasOld) {
+          if (isChanged && oldGroups[ci] && oldGroups[ci].length) {
+            const oldSpans = oldGroups[ci].map(om => {
+              const jp = midiToVocalJianpu(om, row.base);
+              return `<span class="vnum ${jp.cls}" data-dots="${jp.dots}">${jp.num}</span>`;
+            }).join(' ');
+            extraHtml += `<span class="vold" title="旧课堂谱参考">${oldSpans}</span>`;
+          } else {
+            extraHtml += `<span class="vold">·</span>`;
+          }
+        }
+        const tip = `${ch} · ${solText}${isApprox ? ' · 音高待听辨' : ''}`;
+        cellsHtml +=
+          `<button class="vcell${hasJy ? ' has-jy' : ''}${isChanged ? ' vchanged' : ''}${isApprox ? ' vapprox' : ''}" ` +
+          `data-ci="${ci}" title="${_escapeHtmlVocal(tip)}" onclick="playVocalLine(${idx}, 'key', ${ci})">` +
+            `<span class="vnums">${numSpans || '&nbsp;'}</span>` +
+            `<span class="vsol">${solText || '&nbsp;'}</span>` +
+            `<span class="vhan">${_escapeHtmlVocal(ch)}</span>` +
+            extraHtml +
+          `</button>`;
+      }
+
+      const rowTags = [];
+      if (hasOld) rowTags.push('<span class="vrow-tag">课堂对照</span>');
+      if (hasJy) rowTags.push('<span class="vrow-tag">粤拼</span>');
+      if (isModRow) rowTags.push(`<span class="vrow-tag mod">1=${VOCAL_PC_NAMES[((row.base % 12) + 12) % 12]}</span>`);
+      if (row.breath_after && !row.cue) rowTags.push('<span class="vrow-tag breath">换气 ∨</span>');
+
+      const showOrigBtn = Boolean(audioInfo.url || sheet.audio_filename);
+      let actsHtml = `<button class="vbtn primary" data-vact="notes" onclick="playVocalLine(${idx}, 'notes')">▶ 听谱</button>`;
+      if (showOrigBtn) {
+        actsHtml += `<button class="vbtn" data-vact="song" onclick="playVocalLine(${idx}, 'song')">🎧 原唱</button>`;
+      }
+      if (hasClip) {
+        actsHtml += `<button class="vbtn class-btn" data-vact="class" onclick="playVocalLine(${idx}, 'class')">🎓 课堂</button>`;
+      }
+
+      const cueHtml = row.cue
+        ? `<div class="vcue-bar"><span>💡 ${_escapeHtmlVocal(row.cue)}</span>${row.breath_after ? '<span class="vcue-breath">唱满再换气 ∨</span>' : ''}</div>`
+        : '';
+
+      bodyHtml +=
+        `<article class="vrow" id="vrow_${idx}">` +
+          `<div class="vwhen"><strong>${String(idx + 1).padStart(2, '0')}</strong><time>${fmtVocalTime(row.ts ? row.ts[0] : 0)}</time>${rowTags.join('')}</div>` +
+          `<div class="vstrip">${cellsHtml}</div>` +
+          `<div class="vactions">${actsHtml}</div>` +
+          cueHtml +
+        `</article>`;
+    });
+
+    bodyHtml += `</section>`;
+  });
+  rowsRoot.innerHTML = bodyHtml;
+
+  // Render Teacher Coaching Reviews if present (e.g., 成都 5 段课堂讲解)
+  if (sheet.reviews && sheet.reviews.length) {
+    revRoot.style.display = 'block';
+    revRoot.innerHTML =
+      `<div class="vocal-sec-head">🎓 回听老师课堂讲解 · 重点复盘 (${sheet.reviews.length} 段原声)</div>` +
+      `<div class="vrev-grid">` +
+      sheet.reviews.map((rv, rIdx) =>
+        `<div class="vrev-card">` +
+          `<div><h3>${String(rIdx + 1).padStart(2, '0')} · ${_escapeHtmlVocal(rv.title)}</h3><p>${_escapeHtmlVocal(rv.body)}</p></div>` +
+          `<div class="vrev-foot">` +
+            `<span class="vrev-time">原课 ${fmtVocalTime(rv.start_s)} – ${fmtVocalTime(rv.end_s)}</span>` +
+            (rv.audio ? `<button class="vbtn class-btn" id="vrev_btn_${rIdx}" onclick="playVocalReviewClip(${rIdx})">▶ 听老师讲解</button>` : '<span class="vrev-time">仅文字笔记</span>') +
+          `</div>` +
+        `</div>`
+      ).join('') +
+      `</div>`;
+  } else {
+    revRoot.style.display = 'none';
+    revRoot.innerHTML = '';
+  }
+
+  const scroller = document.getElementById('vocalSheetScroll');
+  if (scroller) scroller.scrollTop = 0;
+  setVocalStatus(`${sheet.title} · 已就绪（点击任意字可听音准，或开「🎙️ 音准仪」跟唱）`);
+}
+
+function scrollToVocalSection(elId) {
+  const target = document.getElementById(elId);
+  if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function _markVocalCell(rowIdx, charIdx) {
+  if (vocalRecentCharIdx === charIdx && rowIdx === vocalActiveRowIdx) return;
+  document.querySelectorAll('#vocalRowsRoot .vcell.vactive').forEach(el => el.classList.remove('vactive'));
+  vocalRecentCharIdx = charIdx;
+  if (rowIdx >= 0 && charIdx >= 0) {
+    const rowEl = document.getElementById('vrow_' + rowIdx);
+    const cell = rowEl ? rowEl.querySelector(`.vcell[data-ci="${charIdx}"]`) : null;
+    if (cell) cell.classList.add('vactive');
+  }
+}
+
+function stopVocalPlayback(quiet) {
+  vocalPlayFlag++;
+  if (vocalTimer) { clearInterval(vocalTimer); vocalTimer = null; }
+  const origAudio = document.getElementById('vocalOrigAudio');
+  const clipAudio = document.getElementById('vocalClipAudio');
+  if (origAudio) { try { origAudio.pause(); } catch (_) {} }
+  if (clipAudio) { try { clipAudio.pause(); } catch (_) {} }
+  vocalActiveOscs.forEach(o => { try { o.stop(); } catch (_) {} });
+  vocalActiveOscs = [];
+  document.querySelectorAll('#vocalRowsRoot .vrow.vplaying').forEach(el => el.classList.remove('vplaying'));
+  document.querySelectorAll('#vocalRowsRoot .vcell.vactive').forEach(el => el.classList.remove('vactive'));
+  document.querySelectorAll('#vocalPaperRoot .vbtn.active').forEach(el => el.classList.remove('active'));
+  vocalActiveRowIdx = -1;
+  vocalActiveMode = '';
+  vocalActiveBtnEl = null;
+  vocalRecentCharIdx = -1;
+  if (!quiet) setVocalStatus('已停止');
+}
+
+function _ensureVocalAudioCtx() {
+  if (!vocalAudioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    vocalAudioCtx = new AC();
+  }
+  return vocalAudioCtx;
+}
+
+function playVocalTone(midi, startTime, durS) {
+  const ctx = _ensureVocalAudioCtx();
+  const octShift = parseInt(document.getElementById('vocalOctaveSelect')?.value || '0', 10) || 0;
+  const playMidi = midi + octShift;
+  const freq = 440 * Math.pow(2, (playMidi - 69) / 12);
+  const d = Math.max(0.14, durS);
+
+  const master = ctx.createGain();
+  const lp = ctx.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.setValueAtTime(Math.min(3400, freq * 6), startTime);
+
+  const osc1 = ctx.createOscillator();
+  osc1.type = 'triangle';
+  osc1.frequency.setValueAtTime(freq, startTime);
+
+  const osc2 = ctx.createOscillator();
+  osc2.type = 'sine';
+  osc2.frequency.setValueAtTime(freq * 2, startTime);
+  const g2 = ctx.createGain();
+  g2.gain.setValueAtTime(0.22, startTime);
+
+  master.gain.setValueAtTime(0.0001, startTime);
+  master.gain.exponentialRampToValueAtTime(0.24, startTime + 0.015);
+  master.gain.exponentialRampToValueAtTime(0.11, startTime + d * 0.65);
+  master.gain.exponentialRampToValueAtTime(0.0001, startTime + d);
+
+  osc1.connect(lp);
+  osc2.connect(g2).connect(lp);
+  lp.connect(master).connect(ctx.destination);
+
+  osc1.start(startTime);
+  osc2.start(startTime);
+  osc1.stop(startTime + d + 0.03);
+  osc2.stop(startTime + d + 0.03);
+  vocalActiveOscs.push(osc1, osc2);
+}
+
+function _setVocalTunerTarget(midi, base) {
+  vocalTunerTargetMidi = midi;
+  vocalTunerBaseMidi = base;
+  const tag = document.getElementById('vtTargetTag');
+  if (tag && midi != null) {
+    const jp = midiToVocalJianpu(midi, base);
+    tag.textContent = `目标音: ${jp.num} (${jp.sol}) · ${midiToAbsNoteName(midi)}`;
+  }
+}
+
+async function playVocalLine(rowIdx, mode, charIdx) {
+  const sheet = vocalStore[currentVocalId];
+  if (!sheet || !sheet.rows || !sheet.rows[rowIdx]) return;
+  stopVocalPlayback(true);
+  const id = vocalPlayFlag;
+  const row = sheet.rows[rowIdx];
+  const ts = row.ts || [];
+  const rate = parseFloat(document.getElementById('vocalSpeedSelect')?.value || '1') || 1.0;
+
+  vocalActiveRowIdx = rowIdx;
+  vocalActiveMode = mode;
+  vocalTunerBaseMidi = row.base || 60;
+
+  const rowEl = document.getElementById('vrow_' + rowIdx);
+  if (rowEl) {
+    rowEl.classList.add('vplaying');
+    const actBtn = rowEl.querySelector(`.vbtn[data-vact="${mode}"]`);
+    if (actBtn) { actBtn.classList.add('active'); vocalActiveBtnEl = actBtn; }
+  }
+
+  const labelMap = { song: '原唱', class: '课堂录音', notes: '听谱', key: '单字听音' };
+  setVocalStatus(`${String(rowIdx + 1).padStart(2, '0')} · ${labelMap[mode] || mode} · ${row.l}`);
+
+  const a = ts[0] || 0;
+  const b = ts.length > 1 ? ts[ts.length - 1] : (a + 3.0);
+
+  try {
+    let getNow, isDone;
+    if (mode === 'song' || mode === 'class') {
+      const audioEl = document.getElementById(mode === 'song' ? 'vocalOrigAudio' : 'vocalClipAudio');
+      if (mode === 'class') {
+        const clipSrc = (sheet.clips && row.j >= 0) ? sheet.clips[row.j] : '';
+        if (!clipSrc) throw new Error('NO_CLIP');
+        audioEl.src = clipSrc;
+        audioEl.load();
+      } else {
+        const info = _resolveVocalOrigAudioUrl(sheet);
+        if (!info.url) throw new Error('NO_ORIG_AUDIO');
+        if (audioEl.getAttribute('data-vsrc') !== info.url) {
+          audioEl.src = info.url;
+          audioEl.setAttribute('data-vsrc', info.url);
+          audioEl.load();
+        }
+      }
+      if (audioEl.readyState === 0) {
+        await new Promise((ok, no) => {
+          const onOk = () => { cleanup(); ok(); };
+          const onErr = () => { cleanup(); no(new Error('LOAD_ERR')); };
+          const cleanup = () => { audioEl.removeEventListener('loadedmetadata', onOk); audioEl.removeEventListener('error', onErr); };
+          audioEl.addEventListener('loadedmetadata', onOk);
+          audioEl.addEventListener('error', onErr);
+        });
+      }
+      if (vocalPlayFlag !== id) return;
+      audioEl.playbackRate = rate;
+      audioEl.preservesPitch = true;
+      audioEl.currentTime = mode === 'song' ? Math.max(0, a - 0.12) : 0;
+      await audioEl.play();
+      if (vocalPlayFlag !== id) return;
+      getNow = () => mode === 'song'
+        ? audioEl.currentTime
+        : a + (audioEl.duration > 0 ? (audioEl.currentTime / audioEl.duration) * (b - a) : 0);
+      isDone = () => audioEl.ended || (mode === 'song' && audioEl.currentTime >= b + 0.04);
+    } else {
+      const ctx = _ensureVocalAudioCtx();
+      await ctx.resume();
+      if (vocalPlayFlag !== id) return;
+      const startT = ctx.currentTime + 0.04;
+      if (mode === 'key') {
+        const ns = row.nt.filter((_, k) => row.idx[k] === charIdx);
+        if (!ns.length) { stopVocalPlayback(true); return; }
+        ns.forEach(([midi], k) => playVocalTone(midi, startT + k * 0.44, 0.48));
+        _setVocalTunerTarget(ns[0][0], row.base);
+        _markVocalCell(rowIdx, charIdx);
+        getNow = () => a;
+        isDone = () => ctx.currentTime >= startT + ns.length * 0.44 + 0.12;
+      } else {
+        row.nt.forEach(([midi], k) => {
+          const dt = Math.max(0.14, ((ts[k + 1] || (ts[k] + 0.4)) - ts[k]) * 0.96);
+          playVocalTone(midi, startT + (ts[k] - a) / rate, Math.min(dt, 1.75) / rate);
+        });
+        if (row.nt[0]) _setVocalTunerTarget(row.nt[0][0], row.base);
+        getNow = () => a + (ctx.currentTime - startT) * rate;
+        isDone = () => getNow() >= b + 0.03;
+      }
+    }
+
+    vocalTimer = setInterval(() => {
+      if (vocalPlayFlag !== id) return;
+      if (isDone()) {
+        if (vocalLoopOn && mode !== 'key') {
+          playVocalLine(rowIdx, mode, charIdx);
+        } else {
+          stopVocalPlayback(true);
+          setVocalStatus(`${String(rowIdx + 1).padStart(2, '0')} · 本句结束`);
+        }
+        return;
+      }
+      if (mode !== 'key') {
+        const t = getNow();
+        let k = 0;
+        while (k + 1 < ts.length - 1 && ts[k + 1] <= t) k++;
+        const ci = row.idx[k] != null ? row.idx[k] : 0;
+        _markVocalCell(rowIdx, ci);
+        if (row.nt[k]) _setVocalTunerTarget(row.nt[k][0], row.base);
+      }
+    }, 28);
+  } catch (err) {
+    if (vocalPlayFlag === id) {
+      stopVocalPlayback(true);
+      if (mode === 'song') {
+        setVocalStatus('请先点工具栏「🔊 选原曲」载入本地 FLAC/MP3，或直接使用「▶ 听谱」练习');
+      } else {
+        setVocalStatus('音频播放未能启动，请点击页面重试');
+      }
+    }
+  }
+}
+
+async function playVocalReviewClip(reviewIdx) {
+  const sheet = vocalStore[currentVocalId];
+  if (!sheet || !sheet.reviews || !sheet.reviews[reviewIdx]) return;
+  const rv = sheet.reviews[reviewIdx];
+  if (!rv.audio) return;
+  stopVocalPlayback(true);
+  const id = vocalPlayFlag;
+  const btn = document.getElementById('vrev_btn_' + reviewIdx);
+  if (btn) btn.classList.add('active');
+  setVocalStatus(`🎓 老师讲解 · ${rv.title}`);
+  const clipAudio = document.getElementById('vocalClipAudio');
+  try {
+    clipAudio.src = rv.audio;
+    clipAudio.playbackRate = parseFloat(document.getElementById('vocalSpeedSelect')?.value || '1') || 1.0;
+    clipAudio.preservesPitch = true;
+    await clipAudio.play();
+    clipAudio.onended = () => {
+      if (vocalPlayFlag === id) {
+        stopVocalPlayback(true);
+        setVocalStatus(`🎓 老师讲解结束 · ${rv.title}`);
+      }
+    };
+  } catch (_) {
+    if (vocalPlayFlag === id) {
+      stopVocalPlayback(true);
+      setVocalStatus('无法播放讲解录音');
+    }
+  }
+}
+
+function toggleVocalLoop() {
+  vocalLoopOn = !vocalLoopOn;
+  const btn = document.getElementById('vocalLoopBtn');
+  if (btn) {
+    btn.classList.toggle('on', vocalLoopOn);
+    btn.textContent = vocalLoopOn ? '↻ 循环开' : '↻ 循环关';
+  }
+  setVocalStatus(vocalLoopOn ? '已开启单句循环，点任意句「听谱 / 原唱 / 课堂」反复练唱' : '已关闭单句循环');
+}
+
+function onVocalSpeedOrOctaveChange() {
+  if (vocalActiveRowIdx >= 0 && vocalActiveMode && vocalActiveMode !== 'key') {
+    playVocalLine(vocalActiveRowIdx, vocalActiveMode, -1);
+  }
+}
+
+function onVocalOrigFilePicked(inputEl) {
+  const f = inputEl && inputEl.files && inputEl.files[0];
+  if (!f || !currentVocalId) return;
+  stopVocalPlayback(true);
+  if (vocalOrigBlobUrls[currentVocalId]) {
+    try { URL.revokeObjectURL(vocalOrigBlobUrls[currentVocalId].url); } catch (_) {}
+  }
+  vocalOrigBlobUrls[currentVocalId] = { url: URL.createObjectURL(f), name: f.name };
+  inputEl.value = '';
+  renderCurrentVocalSheet();
+  setVocalStatus(`✓ 已载入原唱音频：${f.name}，现在可点任意句「🎧 原唱」精确跟唱`);
+}
+
+function printVocalSheet() {
+  stopVocalPlayback(true);
+  const title = vocalStore[currentVocalId]?.title || '声乐练习简谱';
+  if (window.PianoScoreNative && typeof window.PianoScoreNative.printSheet === 'function') {
+    window.PianoScoreNative.printSheet(title);
+  } else {
+    window.print();
+  }
+}
+
+// ---------- Client-side GPT Vocal HTML & JSON Importer (100% offline capable!) ----------
+function _extractBalancedJsonArrayJs(src, anchorRegex) {
+  const m = anchorRegex.exec(src);
+  if (!m) return null;
+  const start = src.indexOf('[', m.index + m[0].length - 1);
+  if (start < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\\\') { esc = true; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '[') depth++;
+    else if (ch === ']') {
+      depth--;
+      if (depth === 0) {
+        try { return JSON.parse(src.slice(start, i + 1)); } catch (_) { return null; }
+      }
+    }
+  }
+  return null;
+}
+
+function parseVocalHtmlClientSide(htmlText, filename) {
+  const rowsRaw = _extractBalancedJsonArrayJs(htmlText, /\\b(?:const|let|var)\\s+D\\s*=\\s*\\[/);
+  if (!Array.isArray(rowsRaw) || !rowsRaw.length) {
+    throw new Error('未在 HTML 中找到声乐简谱数组 (const D = [...])');
+  }
+  const clipsRaw = _extractBalancedJsonArrayJs(htmlText, /(?:,|;|\\b(?:const|let|var))\\s*clips\\s*=\\s*\\[/);
+  const clips = Array.isArray(clipsRaw) ? clipsRaw.map(c => c ? String(c) : '') : [];
+
+  const stripTags = s => {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = String(s || '');
+    return (tmp.textContent || '').trim();
+  };
+  let title = '', keyLabel = '', artist = '', notes = '', audioFilename = '', orderNum = 88;
+  const h1M = /<h1[^>]*>([\\s\\S]*?)<\\/h1>/i.exec(htmlText);
+  if (h1M) {
+    const emM = /<em[^>]*>([\\s\\S]*?)<\\/em>/i.exec(h1M[1]);
+    if (emM) {
+      keyLabel = stripTags(emM[1]);
+      title = stripTags(h1M[1].replace(/<em[^>]*>[\\s\\S]*?<\\/em>/gi, ''));
+    } else {
+      title = stripTags(h1M[1]);
+    }
+  }
+  if (!title) title = (filename || '导入声乐谱').replace(/\\.[^.]+$/, '').replace(/^\\d+\\s*/, '').split('·')[0].trim();
+  const tagM = /<div[^>]*class=["'][^"']*\\btag\\b[^"']*["'][^>]*>([\\s\\S]*?)<\\/div>/i.exec(htmlText);
+  const tagTxt = tagM ? stripTags(tagM[1]) : '';
+  if (tagTxt.includes('·')) artist = tagTxt.split('·').pop().trim();
+  const ordM = /(?:\\/|^\\s*)(\\d{1,2})\\b/.exec(tagTxt) || /^(\\d{1,2})\\b/.exec(filename || '');
+  if (ordM) orderNum = parseInt(ordM[1], 10);
+  const noteM = /<header[^>]*>[\\s\\S]*?<p[^>]*>([\\s\\S]*?)<\\/p>[\\s\\S]*?<\\/header>/i.exec(htmlText);
+  if (noteM) notes = stripTags(noteM[1]);
+  const audM = /<audio[^>]*id=["']rec["'][^>]*src=["']([^"']+)["']/i.exec(htmlText);
+  if (audM) audioFilename = stripTags(audM[1]).split('/').pop();
+
+  const hasJy = rowsRaw.some(r => Array.isArray(r.jy) && r.jy.some(Boolean));
+  const hasOld = rowsRaw.some(r => Array.isArray(r.old) && r.old.length > 0);
+  const hasClips = clips.some(Boolean);
+  const lang = (hasJy || tagTxt.includes('粤语')) ? '粤语' : '普通话';
+  if (!keyLabel && rowsRaw[0] && rowsRaw[0].base != null) {
+    keyLabel = '1 = ' + VOCAL_PC_NAMES[((rowsRaw[0].base % 12) + 12) % 12];
+  }
+  const sid = 'vocal_imp_' + Math.abs((title + '|' + rowsRaw.length + '|' + Date.now()).split('').reduce((a, c) => ((a << 5) - a) + c.charCodeAt(0), 0)).toString(16);
+  return {
+    id: sid, order: orderNum, title: title, artist: artist, lang: lang, key_label: keyLabel || '1 = C',
+    notes: notes, audio_filename: audioFilename, audio_song_id: '', is_builtin: false,
+    has_jyutping: hasJy, has_compare: hasOld, has_class_clips: hasClips,
+    rows: rowsRaw, clips: hasClips ? clips : [], reviews: []
+  };
+}
+
+async function onVocalHtmlFileImported(inputEl) {
+  const f = inputEl && inputEl.files && inputEl.files[0];
+  if (!f) return;
+  try {
+    const rawText = await f.text();
+    let sheet = null;
+    if (window.location.protocol.startsWith('http') && !window.PianoScoreNative && window.location.hostname !== 'appassets.androidplatform.net') {
+      try {
+        const res = await fetch('/api/import_vocal_html', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: f.name, content: rawText })
+        });
+        const j = await res.json();
+        if (res.ok && j.sheet) sheet = j.sheet;
+      } catch (_) {}
+    }
+    if (!sheet) {
+      if (f.name.toLowerCase().endsWith('.json') || rawText.trim().startsWith('{')) {
+        sheet = JSON.parse(rawText);
+        if (!sheet || !Array.isArray(sheet.rows)) throw new Error('无效的 .vocalscore.json 文件');
+        if (!sheet.id) sheet.id = 'vocal_imp_' + Date.now().toString(16);
+      } else {
+        sheet = parseVocalHtmlClientSide(rawText, f.name);
+      }
+    }
+    vocalStore[sheet.id] = sheet;
+    userVocalStore[sheet.id] = sheet;
+    savePersistedVocalLibrary();
+    refreshVocalSongSelector(sheet.id);
+    currentVocalId = sheet.id;
+    renderCurrentVocalSheet();
+    setVocalStatus(`✓ 已成功导入声乐谱《${sheet.title}》(${sheet.rows.length} 句) 并永久保存！`);
+  } catch (err) {
+    alert('导入声乐谱失败：' + (err && err.message ? err.message : err));
+  } finally {
+    inputEl.value = '';
+  }
+}
+
+// ---------- Real-Time Vocal Pitch Monitor (YIN CMNDF Autocorrelation) ----------
+function _detectPitchYin(buf, sampleRate) {
+  let rms = 0;
+  for (let i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+  rms = Math.sqrt(rms / buf.length);
+  if (rms < 0.012) return null; // Silence / noise gate
+
+  const half = Math.floor(buf.length / 2);
+  const minTau = Math.max(16, Math.floor(sampleRate / 1050)); // <= 1050 Hz (C6)
+  const maxTau = Math.min(half - 1, Math.floor(sampleRate / 70)); // >= 70 Hz (C#2)
+  const diff = new Float32Array(maxTau + 1);
+  for (let tau = 1; tau <= maxTau; tau++) {
+    let sum = 0;
+    for (let j = 0; j < half; j++) {
+      const d = buf[j] - buf[j + tau];
+      sum += d * d;
+    }
+    diff[tau] = sum;
+  }
+  const cmndf = new Float32Array(maxTau + 1);
+  cmndf[0] = 1;
+  let runningSum = 0;
+  for (let tau = 1; tau <= maxTau; tau++) {
+    runningSum += diff[tau];
+    cmndf[tau] = runningSum > 0 ? (diff[tau] * tau) / runningSum : 1;
+  }
+
+  let tauEst = -1;
+  const thresh = 0.16;
+  for (let tau = minTau; tau < maxTau; tau++) {
+    if (cmndf[tau] < thresh) {
+      while (tau + 1 < maxTau && cmndf[tau + 1] < cmndf[tau]) tau++;
+      tauEst = tau;
+      break;
+    }
+  }
+  if (tauEst < 0) {
+    let bestVal = 0.28;
+    for (let tau = minTau; tau < maxTau; tau++) {
+      if (cmndf[tau] < bestVal) { bestVal = cmndf[tau]; tauEst = tau; }
+    }
+  }
+  if (tauEst < 0) return null;
+
+  // Parabolic interpolation around tauEst
+  let betterTau = tauEst;
+  if (tauEst > 1 && tauEst < maxTau) {
+    const s0 = cmndf[tauEst - 1], s1 = cmndf[tauEst], s2 = cmndf[tauEst + 1];
+    const denom = 2 * (2 * s1 - s2 - s0);
+    if (Math.abs(denom) > 1e-7) betterTau = tauEst + (s2 - s0) / denom;
+  }
+  const freq = sampleRate / betterTau;
+  if (!isFinite(freq) || freq < 68 || freq > 1100) return null;
+  return { freq: freq, clarity: Math.max(0, 1 - cmndf[tauEst]) };
+}
+
+function toggleVocalTuner(forceState) {
+  const panel = document.getElementById('vocalTunerPanel');
+  const btn = document.getElementById('vocalTunerToggleBtn');
+  if (!panel) return;
+  const wantOpen = typeof forceState === 'boolean' ? forceState : !panel.classList.contains('open');
+  if (wantOpen) {
+    panel.classList.add('open');
+    if (btn) { btn.classList.add('tuner-on'); btn.textContent = '🎙️ 音准仪开'; }
+    startVocalTuner();
+  } else {
+    panel.classList.remove('open');
+    if (btn) { btn.classList.remove('tuner-on'); btn.textContent = '🎙️ 音准仪'; }
+    stopVocalTuner();
+  }
+}
+
+async function startVocalTuner() {
+  if (vocalTunerRunning) return;
+  const verdictEl = document.getElementById('vtVerdictText');
+  const noteEl = document.getElementById('vtNoteNameText');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (verdictEl) verdictEl.textContent = '当前环境不支持麦克风采集';
+    return;
+  }
+  try {
+    if (verdictEl) verdictEl.textContent = '正在申请麦克风权限…';
+    vocalTunerStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    const AC = window.AudioContext || window.webkitAudioContext;
+    vocalTunerCtx = new AC();
+    const src = vocalTunerCtx.createMediaStreamSource(vocalTunerStream);
+    vocalTunerAnalyser = vocalTunerCtx.createAnalyser();
+    vocalTunerAnalyser.fftSize = 2048;
+    src.connect(vocalTunerAnalyser);
+    vocalTunerRunning = true;
+    vocalTunerHistory = [];
+    if (noteEl) noteEl.textContent = '正在监听人声…';
+    if (verdictEl) verdictEl.textContent = '请发声试唱';
+    _vocalTunerLoop();
+  } catch (err) {
+    if (verdictEl) verdictEl.textContent = '麦克风未授权或未接入';
+    if (noteEl) noteEl.textContent = '请允许麦克风权限';
+  }
+}
+
+function stopVocalTuner() {
+  vocalTunerRunning = false;
+  if (vocalTunerRaf) { cancelAnimationFrame(vocalTunerRaf); vocalTunerRaf = 0; }
+  if (vocalTunerStream) {
+    vocalTunerStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+    vocalTunerStream = null;
+  }
+  if (vocalTunerCtx) {
+    try { vocalTunerCtx.close(); } catch (_) {}
+    vocalTunerCtx = null;
+  }
+  vocalTunerAnalyser = null;
+}
+
+function _vocalTunerLoop() {
+  if (!vocalTunerRunning || !vocalTunerAnalyser || !vocalTunerCtx) return;
+  const buf = new Float32Array(vocalTunerAnalyser.fftSize);
+  vocalTunerAnalyser.getFloatTimeDomainData(buf);
+  const res = _detectPitchYin(buf, vocalTunerCtx.sampleRate);
+  const now = performance.now();
+
+  const jpEl = document.getElementById('vtJianpuText');
+  const solEl = document.getElementById('vtSolfegeText');
+  const noteEl = document.getElementById('vtNoteNameText');
+  const freqEl = document.getElementById('vtFreqText');
+  const verdictEl = document.getElementById('vtVerdictText');
+  const needle = document.getElementById('vtNeedle');
+
+  if (res) {
+    const midiFloat = 69 + 12 * Math.log2(res.freq / 440);
+    const midiNearest = Math.round(midiFloat);
+    const cents = Math.round((midiFloat - midiNearest) * 100);
+    const jp = midiToVocalJianpu(midiNearest, vocalTunerBaseMidi);
+    const octMark = jp.oct > 0 ? '·高' : (jp.oct < 0 ? '·低' : '');
+
+    if (jpEl) jpEl.textContent = jp.num;
+    if (solEl) solEl.textContent = jp.sol + octMark;
+    if (noteEl) noteEl.textContent = `${midiToAbsNoteName(midiNearest)} (${cents >= 0 ? '+' : ''}${cents}¢)`;
+    if (freqEl) freqEl.textContent = `${res.freq.toFixed(1)} Hz · 首调 1=${VOCAL_PC_NAMES[((vocalTunerBaseMidi % 12) + 12) % 12]}`;
+
+    const pct = Math.max(4, Math.min(96, 50 + cents));
+    if (needle) needle.style.left = pct + '%';
+    if (verdictEl) {
+      if (Math.abs(cents) <= 15) {
+        verdictEl.textContent = '✓ 音准稳';
+        verdictEl.style.color = '#4fd1c5';
+      } else if (cents < -15) {
+        verdictEl.textContent = `↓ 略偏低 (${cents}¢)`;
+        verdictEl.style.color = '#f6a35f';
+      } else {
+        verdictEl.textContent = `↑ 略偏高 (+${cents}¢)`;
+        verdictEl.style.color = '#f59e0b';
+      }
+    }
+    vocalTunerHistory.push({ midi: midiFloat, cents: cents, ts: now });
+  } else {
+    vocalTunerHistory.push({ midi: null, cents: 0, ts: now });
+  }
+  if (vocalTunerHistory.length > 150) vocalTunerHistory.shift();
+  _drawVocalPitchCanvas();
+  vocalTunerRaf = requestAnimationFrame(_vocalTunerLoop);
+}
+
+function _drawVocalPitchCanvas() {
+  const cv = document.getElementById('vocalPitchCanvas');
+  if (!cv) return;
+  const rect = cv.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  const g = cv.getContext('2d');
+  g.clearRect(0, 0, w, h);
+
+  const valid = vocalTunerHistory.filter(p => p.midi != null);
+  const centerMidi = vocalTunerTargetMidi != null
+    ? vocalTunerTargetMidi
+    : (valid.length ? valid[valid.length - 1].midi : vocalTunerBaseMidi + 4);
+  const span = 10; // +/- 5 semitones vertical window
+  const midiToY = m => h * (0.5 - (m - centerMidi) / span);
+
+  // Subtle semitone grid lines
+  g.strokeStyle = 'rgba(255,255,255,0.06)';
+  g.lineWidth = 1;
+  for (let dm = -4; dm <= 4; dm++) {
+    const y = midiToY(Math.round(centerMidi) + dm);
+    g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke();
+  }
+
+  // Target note golden guide line
+  if (vocalTunerTargetMidi != null) {
+    const ty = midiToY(vocalTunerTargetMidi);
+    g.save();
+    g.strokeStyle = 'rgba(232,179,90,0.85)';
+    g.lineWidth = Math.max(1.5, dpr);
+    g.setLineDash([6 * dpr, 4 * dpr]);
+    g.beginPath(); g.moveTo(0, ty); g.lineTo(w, ty); g.stroke();
+    g.restore();
+  }
+
+  // Live pitch trace curve
+  const n = vocalTunerHistory.length;
+  if (n > 1) {
+    g.lineWidth = Math.max(2.2, 2.2 * dpr);
+    g.lineCap = 'round';
+    g.lineJoin = 'round';
+    let penDown = false;
+    g.beginPath();
+    for (let i = 0; i < n; i++) {
+      const pt = vocalTunerHistory[i];
+      if (pt.midi == null) { penDown = false; continue; }
+      const x = (i / 149) * w;
+      const y = Math.max(4, Math.min(h - 4, midiToY(pt.midi)));
+      if (!penDown) { g.moveTo(x, y); penDown = true; }
+      else g.lineTo(x, y);
+    }
+    g.strokeStyle = '#4fd1c5';
+    g.stroke();
+  }
+}
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && activeStudioMode === 'vocal') stopVocalPlayback();
+});
+
 window.addEventListener('DOMContentLoaded', initApp);
 </script>
 </body>
@@ -6297,6 +7958,7 @@ def index():
     html = (
         MOBILE_APP_HTML_TEMPLATE
         .replace('__EMBEDDED_LIBRARY_JSON__', '{}')
+        .replace('__EMBEDDED_VOCAL_LIBRARY_JSON__', '{}')
         .replace('__SCORE_CATALOG_JSON__', _get_compact_catalog_json())
     )
     return render_template_string(html)
@@ -6307,7 +7969,7 @@ def build_standalone_offline_html(
     clean_release: bool = False,
     out_path: Path | None = None,
 ) -> Path:
-    """Package built-in public-domain demo scores (+ optional local library) into a compact Standalone Offline Mobile App."""
+    """Package built-in public-domain demo scores (+ optional local library & vocal sheets) into a Standalone Offline Mobile App."""
     embedded = {}
     for sid, bundle in BUILTIN_DEMO_BUNDLES.items():
         embedded[sid] = {'raw': bundle['raw']}
@@ -6320,12 +7982,17 @@ def build_standalone_offline_html(
                 # Store raw score compactly; C-Major white-key edition is transposed instantaneously in client JS!
                 embedded[p['id']] = {'raw': bundle['raw']}
 
+    vocal_embedded = get_all_vocal_sheets(clean_release=clean_release, refresh_local=(not clean_release))
+    print(f'[Offline App Builder] Embedding {len(vocal_embedded)} vocal practice sheets (clean_release={clean_release})...', flush=True)
+
     target_html = out_path or OFFLINE_HTML_PATH
     target_html.parent.mkdir(parents=True, exist_ok=True)
     embedded_json = json.dumps(embedded, ensure_ascii=False, separators=(',', ':'))
+    vocal_json = json.dumps(vocal_embedded, ensure_ascii=False, separators=(',', ':'))
     standalone_html = (
         MOBILE_APP_HTML_TEMPLATE
         .replace('__EMBEDDED_LIBRARY_JSON__', embedded_json)
+        .replace('__EMBEDDED_VOCAL_LIBRARY_JSON__', vocal_json)
         .replace('__SCORE_CATALOG_JSON__', _get_compact_catalog_json())
     )
     target_html.write_text(standalone_html, encoding='utf-8')

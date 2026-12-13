@@ -114,14 +114,15 @@ def _generate_app_icon_locked(out_png: Path, size_px: int = 192) -> None:
 ANDROID_MANIFEST_XML = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="studio.pianoscore.app"
-    android:versionCode="31"
-    android:versionName="3.1.0">
+    android:versionCode="32"
+    android:versionName="3.2.0">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
         android:label="琴谱工坊 PianoScore"
@@ -173,6 +174,7 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
@@ -186,6 +188,7 @@ import android.util.AtomicFile;
 import android.util.Base64;
 import android.view.WindowInsets;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -230,17 +233,20 @@ public class MainActivity extends Activity {
     static final String START = ORIGIN + "/assets/web/index.html";
     private static final int REQ_IMPORT = 2001;
     private static final int REQ_EXPORT = 2002;
-    private static final int MAX_LIB_BYTES = 25 * 1024 * 1024;
+    private static final int REQ_RECORD_AUDIO = 2003;
+    private static final int MAX_LIB_BYTES = 35 * 1024 * 1024;
     private static final int UDP_DISCOVERY_PORT = 5081;
     private static final String MCAST_GROUP = "239.255.80.80";
 
     private WebView webView;
     private FrameLayout rootLayout;
     private ValueCallback<Uri[]> fileCallback;
+    private PermissionRequest pendingWebPermissionRequest = null;
     private final ExecutorService disk = Executors.newSingleThreadExecutor();
     private final ExecutorService netExec = Executors.newSingleThreadExecutor();
     private volatile byte[] pendingExportBytes = null;
     private volatile String lastSyncedBundlesJson = "";
+    private volatile String lastSyncedVocalJson = "";
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -315,6 +321,35 @@ public class MainActivity extends Activity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                runOnUiThread(() -> {
+                    String[] resources = request.getResources();
+                    boolean wantsAudio = false;
+                    if (resources != null) {
+                        for (String r : resources) {
+                            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
+                                wantsAudio = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!wantsAudio) {
+                        request.deny();
+                        return;
+                    }
+                    if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                    } else {
+                        if (pendingWebPermissionRequest != null) {
+                            try { pendingWebPermissionRequest.deny(); } catch (Exception ignored) {}
+                        }
+                        pendingWebPermissionRequest = request;
+                        requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+                    }
+                });
+            }
+
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
@@ -669,6 +704,59 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String loadVocalLibrary() {
+            String data = readPrivate("user_vocal_library_v1.json");
+            return data != null ? data : "";
+        }
+
+        @JavascriptInterface
+        public void saveVocalLibrary(String json) {
+            if (json == null || json.length() > MAX_LIB_BYTES) return;
+            disk.execute(() -> {
+                try {
+                    writePrivate("user_vocal_library_v1.json", json);
+                } catch (Exception e) {
+                    notice("保存声乐谱库失败: " + e.getMessage());
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void syncLanVocalLibrary(String hostUrl) {
+            netExec.execute(() -> {
+                try {
+                    String clean = hostUrl != null ? hostUrl.trim() : "";
+                    while (clean.endsWith("/")) clean = clean.substring(0, clean.length() - 1);
+                    String body = readHttpUtf8(clean + "/api/vocal_all", 20000, MAX_LIB_BYTES);
+                    if (body == null || body.isEmpty()) {
+                        throw new java.io.IOException("Empty vocal response");
+                    }
+                    lastSyncedVocalJson = body;
+                    runOnUiThread(() -> {
+                        if (webView != null) {
+                            webView.evaluateJavascript("window.AndroidShell?.onLanVocalReady(true, '')", null);
+                        }
+                    });
+                } catch (Exception e) {
+                    lastSyncedVocalJson = "";
+                    final String msg = JSONObject.quote(e.getMessage() != null ? e.getMessage() : "Error");
+                    runOnUiThread(() -> {
+                        if (webView != null) {
+                            webView.evaluateJavascript("window.AndroidShell?.onLanVocalReady(false, " + msg + ")", null);
+                        }
+                    });
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String consumeSyncedVocalLibrary() {
+            String data = lastSyncedVocalJson;
+            lastSyncedVocalJson = "";
+            return data != null ? data : "";
+        }
+
+        @JavascriptInterface
         public void openExternalUrl(String url) {
             if (url == null || !url.startsWith("http")) return;
             runOnUiThread(() -> {
@@ -714,6 +802,23 @@ public class MainActivity extends Activity {
                     notice("无法启动打印/PDF服务: " + e.getMessage());
                 }
             });
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RECORD_AUDIO && pendingWebPermissionRequest != null) {
+            PermissionRequest req = pendingWebPermissionRequest;
+            pendingWebPermissionRequest = null;
+            boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                req.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+            } else {
+                req.deny();
+                notice("未授予麦克风权限，实时音准仪暂不可用");
+            }
         }
     }
 
@@ -783,7 +888,7 @@ def build_apk(force_retranscribe: bool = True, clean_release: bool = False) -> P
     if clean_release:
         DIST_DIR.mkdir(parents=True, exist_ok=True)
         html_out = DIST_DIR / 'PianoScore_Mobile_Offline_App.html'
-        final_apk = DIST_DIR / 'PianoScore_Studio_v3.1.0.apk'
+        final_apk = DIST_DIR / 'PianoScore_Studio_v3.2.0.apk'
     else:
         html_out = studio_app.OFFLINE_HTML_PATH
         final_apk = studio_app.APK_OUTPUT_PATH

@@ -219,6 +219,88 @@ class TestPianoScoreStudio(unittest.TestCase):
         self.assertEqual(r_imp.status_code, 200)
         self.assertIn('score', r_imp.get_json())
 
+    def test_vocal_studio_library_and_html_importer(self) -> None:
+        import json
+        import app as studio_app
+        import vocal_library as vl
+
+        # 1. Verify built-in royalty-free vocal sheets work cleanly in any environment
+        builtin = vl.get_builtin_public_domain_vocal_sheets()
+        self.assertIn('vocal_demo_molihua', builtin)
+        self.assertIn('vocal_demo_ode_to_joy', builtin)
+        for sh in builtin.values():
+            self.assertGreaterEqual(len(sh['rows']), 4)
+            self.assertTrue(sh['is_builtin'])
+
+        # 2. Verify GPT Jianpu/Solfège/Jyutping HTML parser & companion classroom enrichment
+        sample_html = """<!doctype html><html lang="zh-CN"><head><title>测试曲 · 简谱与唱名</title></head><body>
+        <header><div class="tag">声乐练习 / 09 粤语 · 测试歌手</div><h1>测试曲 <em>1 = G</em></h1>
+        <p>注意句尾气息托举。</p></header>
+        <audio id="rec" src="../demo_test.flac"></audio>
+        <script>
+        const D = [
+          {"sec":"主歌一","l":"春风拂面","base":55,"ts":[1.0,1.4,1.8,2.2,2.8],"nt":[[55,0],[57,0],[59,1],[62,0]],"jy":["ceon1","fung1","fat1","min6"],"idx":[0,1,2,3],"j":0}
+        ], clips = ["data:audio/mpeg;base64,SUQz"];
+        </script></body></html>"""
+        parsed = vl.parse_vocal_html_text(sample_html, filename='09 测试曲 · 简谱与唱名.html')
+        self.assertEqual(parsed['title'], '测试曲')
+        self.assertEqual(parsed['artist'], '测试歌手')
+        self.assertEqual(parsed['lang'], '粤语')
+        self.assertEqual(parsed['key_label'], '1 = G')
+        self.assertEqual(parsed['audio_filename'], 'demo_test.flac')
+        self.assertTrue(parsed['has_jyutping'])
+        self.assertTrue(parsed['has_class_clips'])
+        self.assertEqual(len(parsed['rows']), 1)
+
+        companion_html = """<!doctype html><html><body><h1>测试曲课堂</h1><script>
+        const rows=[[[["春","1","1",false],["风","2","1",false],["拂","3","1",false],["面","5","2",true]],10,"柔和起音，句尾留气。",true]],reviews=[["呼吸要点","唱满再换气。",12.5,28.0]],srcs=["data:audio/mpeg;base64,AAA","data:audio/mpeg;base64,BBB"];
+        </script></body></html>"""
+        comp = vl.parse_classroom_companion_html(companion_html)
+        self.assertIsNotNone(comp)
+        self.assertTrue(vl.enrich_sheet_with_classroom(parsed, comp))
+        self.assertEqual(parsed['rows'][0]['cue'], '柔和起音，句尾留气。')
+        self.assertTrue(parsed['rows'][0]['breath_after'])
+        self.assertEqual(len(parsed['reviews']), 1)
+        self.assertEqual(parsed['reviews'][0]['audio'], 'data:audio/mpeg;base64,BBB')
+
+        # 3. Verify clean_release vocal isolation (public-domain only)
+        clean_vocals = studio_app.get_all_vocal_sheets(clean_release=True)
+        self.assertEqual(set(clean_vocals.keys()), {'vocal_demo_molihua', 'vocal_demo_ode_to_joy'})
+
+        # 4. Verify Flask Vocal Studio API endpoints & UI markers
+        client = studio_app.app.test_client()
+        r_list = client.get('/api/vocal_songs')
+        self.assertEqual(r_list.status_code, 200)
+        sheets_meta = r_list.get_json().get('sheets', [])
+        self.assertGreaterEqual(len(sheets_meta), 2)
+
+        r_one = client.get('/api/vocal_sheet/vocal_demo_molihua')
+        self.assertEqual(r_one.status_code, 200)
+        self.assertEqual(r_one.get_json()['title'], '茉莉花')
+
+        r_all = client.get('/api/vocal_all')
+        self.assertEqual(r_all.status_code, 200)
+        self.assertIn('vocal_demo_molihua', r_all.get_json())
+
+        r_imp_v = client.post(
+            '/api/import_vocal_html',
+            data=json.dumps({'filename': '09_unit_test.html', 'content': sample_html}),
+            content_type='application/json',
+        )
+        self.assertEqual(r_imp_v.status_code, 200)
+        imp_id = r_imp_v.get_json()['sheet']['id']
+        # Clean up test artifact file from output/vocal_custom
+        cust_f = studio_app.VOCAL_CUSTOM_DIR / f'{imp_id}.vocalscore.json'
+        if cust_f.exists():
+            cust_f.unlink()
+        studio_app.VOCAL_STORE.pop(imp_id, None)
+
+        html = studio_app.MOBILE_APP_HTML_TEMPLATE
+        self.assertIn('id="tabStudioVocal"', html)
+        self.assertIn('id="vocalStudioView"', html)
+        self.assertIn('id="vocalTunerPanel"', html)
+        self.assertIn('parseVocalHtmlClientSide', html)
+
 
 if __name__ == '__main__':
     unittest.main()
